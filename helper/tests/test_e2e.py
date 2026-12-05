@@ -16,6 +16,9 @@ import tempfile
 import time
 import tty
 
+# the card sits on a pseudo-terminal: rsim-card takes one only with this
+os.environ["RSIM_TEST_PTY"] = "1"
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fakecard import FakeCard, FCP_MF, EF_DATA  # noqa: E402
 

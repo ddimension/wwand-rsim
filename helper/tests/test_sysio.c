@@ -3,9 +3,11 @@
  *
  * Monotonic milliseconds past 2^31, and a send that has one deadline.
  */
+#define _XOPEN_SOURCE 600
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -122,6 +124,81 @@ int main(void)
 		}
 		CHECK(n == sizeof(big) && !memcmp(big, got, n));
 		close(sv[1]);
+	}
+	current_test = "port_name_ok";
+	{
+		/* a serial port, a vendor driver's or a second UART included */
+		CHECK(rsim_port_name_ok("/dev/ttyUSB2"));
+		CHECK(rsim_port_name_ok("/dev/ttyACM0"));
+		CHECK(rsim_port_name_ok("/dev/ttyHS1"));
+		CHECK(rsim_port_name_ok("/dev/ttyXRUSB0"));
+		CHECK(rsim_port_name_ok("/dev/rfcomm0"));
+		/* somebody's terminal: a virtual console, the console, another login */
+		CHECK(!rsim_port_name_ok("/dev/tty1"));
+		CHECK(!rsim_port_name_ok("/dev/tty"));
+		CHECK(!rsim_port_name_ok("/dev/console"));
+		CHECK(!rsim_port_name_ok("/dev/ptmx"));
+		CHECK(!rsim_port_name_ok("/dev/rfcomm"));
+		CHECK(!rsim_port_name_ok("/dev/rfcommXYZ"));
+		CHECK(!rsim_port_name_ok("/dev/usb/ttyUSB0"));
+		CHECK(!rsim_port_name_ok("/tmp/ttyUSB0"));
+		unsetenv("RSIM_TEST_PTY");
+		CHECK(!rsim_port_name_ok("/dev/pts/3"));
+		/* the tests' pty: only by the hook, and never inside SSH */
+		setenv("RSIM_TEST_PTY", "1", 1);
+		unsetenv("SSH_CONNECTION");
+		unsetenv("SSH_CLIENT");
+		CHECK(rsim_port_name_ok("/dev/pts/3"));
+		setenv("SSH_CONNECTION", "10.0.0.2 5000 10.0.0.1 22", 1);
+		CHECK(!rsim_port_name_ok("/dev/pts/3"));
+		unsetenv("SSH_CONNECTION");
+		unsetenv("RSIM_TEST_PTY");
+	}
+	current_test = "port_fd_ok";
+	{
+		int fd = open("/dev/null", O_RDWR);
+
+		/* a character device, not a terminal */
+		CHECK(fd >= 0 && !rsim_port_fd_ok(fd));
+		if (fd >= 0)
+			close(fd);
+		/* a pty's slave: refused, unless the tests' hook says otherwise */
+		fd = posix_openpt(O_RDWR | O_NOCTTY);
+		if (fd >= 0 && !grantpt(fd) && !unlockpt(fd) && ptsname(fd)) {
+			int s = open(ptsname(fd), O_RDWR | O_NOCTTY);
+
+			CHECK(s >= 0 && !rsim_port_fd_ok(s));
+			setenv("RSIM_TEST_PTY", "1", 1);
+			CHECK(s >= 0 && rsim_port_fd_ok(s));
+			/* ...but not while a process has it as its controlling
+			 * terminal (a getty, a login shell) */
+			if (s >= 0) {
+				int pp[2];
+				pid_t pid;
+				char c = 0;
+
+				CHECK(!pipe(pp));
+				pid = fork();
+				if (!pid) {
+					setsid();
+					close(open(ptsname(fd), O_RDWR));	/* becomes its ctty */
+					(void)!write(pp[1], "x", 1);
+					pause();
+					_exit(0);
+				}
+				CHECK(read(pp[0], &c, 1) == 1);
+				CHECK(!rsim_port_fd_ok(s));
+				kill(pid, SIGKILL);
+				waitpid(pid, NULL, 0);
+				close(pp[0]);
+				close(pp[1]);
+			}
+			unsetenv("RSIM_TEST_PTY");
+			if (s >= 0)
+				close(s);
+		}
+		if (fd >= 0)
+			close(fd);
 	}
 	return check_done("test_sysio");
 }

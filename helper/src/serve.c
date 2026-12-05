@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "serve.h"
+#include "sysio.h"
 
 #define WORDS_MAX 32
 
@@ -189,12 +190,12 @@ static int device_ok(const char *spec)
 		path = spec + l;
 		if (!*path && l)
 			return 1;	/* `phoenix:` alone is not a path */
-		/* ...and a serial port by its name: /dev/mtdN, /dev/mem, /dev/kmsg
-		 * are character devices too (found by audit, 2026-09-27) */
+		/* ...and a serial port by its name: /dev/mtdN or /dev/mem are
+		 * character devices too, /dev/pts/N another login's terminal
+		 * (rsim_port_name_ok has the rule; the backends refuse a port a
+		 * process holds as its terminal on top) */
 		return !strncmp(path, "/dev/", 5) && !strstr(path, "/..") && realpath(path, real) &&
-		       (!strncmp(real, "/dev/tty", 8) || !strncmp(real, "/dev/rfcomm", 11) ||
-			!strncmp(real, "/dev/pts/", 9)) && strcmp(real, "/dev/tty") &&
-		       !stat(real, &st) && S_ISCHR(st.st_mode);
+		       rsim_port_name_ok(real) && !stat(real, &st) && S_ISCHR(st.st_mode);
 	}
 	return 1;
 }

@@ -285,7 +285,12 @@ function ssh_hosts(readers, modems)
 
 // One authorized_keys line: the key, allowed to run wwand-rsim's own calls
 // for these readers and nothing else (rsim-card --serve; no shell, no
-// terminal, no forwarding). Without specs it serves every reader there.
+// terminal, no forwarding). Without specs it serves every reader there —
+// and every modem's card through `wwandctl rsim proxy`, APN logins with it;
+// ssh_key never prints that form, only READER_PLACEHOLDER for the user to
+// replace.
+const READER_PLACEHOLDER = '<reader>';
+
 function authorized_line(pub, specs, helper)
 {
 	// a spec is taken as an fnmatch pattern there: a reader name's own
@@ -358,8 +363,10 @@ function ssh_key(args, run)
 	};
 	let want = filter(args ?? [], (a) => substr(a, 0, 1) != '-')[0];
 
+	// a machine nothing is configured for yet: a line that serves nothing
+	// until its reader is written in, rather than one that serves them all
 	if (want != null && !hosts[want])
-		hosts = { [want]: [] };
+		hosts = { [want]: [ READER_PLACEHOLDER ] };
 	else if (want != null)
 		hosts = { [want]: hosts[want] };
 
@@ -367,16 +374,19 @@ function ssh_key(args, run)
 
 	if (!length(keys(hosts))) {
 		printf('No reader on another machine is configured yet. For one, put this line into the\n' +
-		       'authorized_keys of the user there (restricted to wwand-rsim; add the readers it\n' +
-		       'may serve after --serve, e.g. \'bt:AA:BB:CC:DD:EE:FF\' or \'wwand:*\'):\n\n%s\n',
-		       authorized_line(pub.out, []));
+		       'authorized_keys of the user there (restricted to wwand-rsim), with %s replaced\n' +
+		       'by the readers it may serve, e.g. \'bt:AA:BB:CC:DD:EE:FF\' or \'wwand:*\' — as it\n' +
+		       'stands it serves none:\n\n%s\n',
+		       READER_PLACEHOLDER, authorized_line(pub.out, [ READER_PLACEHOLDER ]));
 		return;
 	}
 
 	for (let h, specs in hosts) {
 		let user = split(h, '@')[0];
 
-		printf('%s — %s:\n', h, length(specs) ? join(', ', specs) : 'any reader');
+		printf('%s — %s:\n', h, (specs[0] == READER_PLACEHOLDER)
+			? sprintf('nothing configured yet; replace %s with its readers', READER_PLACEHOLDER)
+			: join(', ', specs));
 		printf('  into %s:\n\n%s\n\n', (user == 'root') ? '/etc/dropbear/authorized_keys (OpenWrt) or /root/.ssh/authorized_keys'
 		                                             : sprintf('~%s/.ssh/authorized_keys', user),
 		       authorized_line(pub.out, specs, helper_of(h)));

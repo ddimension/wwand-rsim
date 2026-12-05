@@ -22,4 +22,23 @@ int64_t rsim_now_ms(void);
  * that hung up or errored, or send's own). */
 int rsim_send_all(int fd, const void *buf, size_t n, int timeout_ms);
 
+/* May rsim-card open this serial port? `real` is its resolved path. A
+ * serial port by its name — /dev/tty<letters…> (ttyUSB, ttyACM, ttyS, ttyAMA,
+ * a vendor's ttyXRUSB) or /dev/rfcomm* — that is not the system console.
+ * Refused: /dev/pts/N (another login's session), /dev/ttyN (a virtual
+ * console), /dev/tty, /dev/console and the console's port (/dev/ttyMSM0 on
+ * the Chateau). The backends read what arrives on the port and write AT
+ * commands to it, so on somebody's terminal they would read the keystrokes
+ * typed there (a password at a sudo prompt) and write onto that screen.
+ * /dev/pts is allowed for the tests only (RSIM_TEST_PTY, honoured outside an
+ * SSH session, like every RSIM_TEST_ hook). 1: allowed; 0: not. */
+int rsim_port_name_ok(const char *real);
+
+/* The same for an open descriptor: a character device, a terminal, its path
+ * (from /proc/self/fd, not the name it was opened by — a symlink in /dev
+ * proves nothing) passes rsim_port_name_ok, and no process holds it as its
+ * controlling terminal (a getty on a second UART, a login on a USB serial
+ * console — what the name cannot tell). 1: allowed; 0: not. */
+int rsim_port_fd_ok(int fd);
+
 #endif

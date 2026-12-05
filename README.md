@@ -233,23 +233,34 @@ command="rsim-card --serve 'bt:AA:BB:CC:DD:EE:FF' 'wwand:iccid:8949…'",no-pty,
 
 `rsim-card --serve` runs only wwand-rsim's own calls — rsim-card for the
 readers listed (fnmatch patterns, where `*` does not cross a `/`:
-`at:/dev/ttyUSB*`; none: any), its `--list` (with readers listed: their rows
+`at:/dev/ttyUSB*`; none: any — which `ssh-key` never prints: for a machine
+nothing is configured for yet it prints `'<reader>'`, which serves nothing
+until it is replaced), its `--list` (with readers listed: their rows
 only — not the other cards of that machine, their ICCIDs and settings), and
 on a wwand router `wwandctl rsim proxy` for `wwand:<modem>` /
 `wwand:iccid:<ICCID>` targets listed — split into words and exec'd, never
 through a shell. Only rsim-card's own options pass. An `rspro:` reader is
 never served (it would make that machine connect to any host it is told);
 a SIM bank is reached from the router directly. A reader that names a
-path (`at:`, `phoenix:`) has to be, under `--serve`, a path under `/dev`
-that resolves to `/dev/tty*`, `/dev/rfcomm*` or `/dev/pts/*` and is a
-character device; rsim-card itself, `--serve` or not, opens only a serial
-port (a character device that is a tty): named a file, it would read it out
-and write AT commands over it. It is
+path (`at:`, `phoenix:`) has to be a serial port (`/dev/tty<name>`,
+`/dev/rfcomm*`) that is not somebody's terminal — not another login's
+`/dev/pts/N`, a virtual console, the system console (`/dev/ttyMSM0` on the
+Chateau), nor a port a getty or a login holds — checked by `--serve` and again
+by rsim-card itself on the port it opened, so `wwandctl rsim test` and the
+LuCI *Test* go by it too. Named a file it would read it out and write AT
+commands over it; named somebody's terminal it would read the keystrokes typed
+there. It is
 part of rsim-card, so it works on a PC with nothing but rsim-card as well as
 on a wwand router. `wwandctl rsim scan user@host` says what is wrong when a
 machine does not answer: no key yet, key not accepted (and the line to put
 there), a restricted key that does not allow the call, rsim-card missing,
 a changed host key, not reachable.
+
+**A lent eUICC is lent whole.** In either mode (SIM Access or APDU) the
+borrower sends the card any APDU — the proxy passes them on unfiltered — the
+eUICC's own commands (ES10) included: it can list, enable,
+disable and **delete** the eSIM profiles on it, not only use the one that
+runs. Lend an eUICC only to a router you would hand the card itself.
 
 **A reader on another machine:** `rsim_reader 'ssh:<user>@<host>:<reader>'`
 runs the helper there over SSH, e.g. `ssh:rsim@pc.lan:wbsm:`. On the router,

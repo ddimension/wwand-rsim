@@ -21,6 +21,10 @@ else
 	MODPATH="/usr/lib/ucode/*.so"
 fi
 
+# the e2e test lends a card on a pseudo-terminal; rsim-card takes one only
+# with this (helper/src/sysio.h rsim_port_name_ok)
+export RSIM_TEST_PTY=1
+
 OVL="$(mktemp -d)"
 trap 'rm -rf "$OVL"' EXIT
 mkdir "$OVL/wwand"

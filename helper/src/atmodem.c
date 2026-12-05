@@ -762,20 +762,14 @@ struct rsim_backend *atmodem_open(const struct at_cfg *cfg)
 		free(a);
 		return NULL;
 	}
-	/* a modem port is a character device: anything else named here (a file,
-	 * through a key that allows `at:*`) would be read out and written over
-	 * with AT commands */
-	{
-		struct stat st;
-
-		/* ...and a terminal: /dev/mtdN or /dev/mem are character devices
-		 * too (found by audit, 2026-09-27) */
-		if (fstat(a->fd, &st) || !S_ISCHR(st.st_mode) || !isatty(a->fd)) {
-			log_err("%s: not a serial port (a tty) — not a modem port, not used", cfg->dev);
-			close(a->fd);
-			free(a);
-			return NULL;
-		}
+	/* a modem's port and nothing else: a file (through a key that allows
+	 * `at:*`) would be read out and written over with AT commands, somebody's
+	 * terminal read for its keystrokes (rsim_port_fd_ok) */
+	if (!rsim_port_fd_ok(a->fd)) {
+		log_err("%s: not a serial port, or somebody's terminal (a console, a login) — not used", cfg->dev);
+		close(a->fd);
+		free(a);
+		return NULL;
 	}
 	/* One helper per port. Two would read each other's answers, and the
 	 * first to end would switch the radio back on under the other, which

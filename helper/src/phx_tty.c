@@ -15,6 +15,7 @@
 #include "log.h"
 #include "meta.h"
 #include "phoenix.h"
+#include "sysio.h"
 
 /*
  * The Phoenix transport over a kernel tty (a USB-serial bridge with its
@@ -214,16 +215,12 @@ struct phx_io *phx_tty_open(const char *dev)
 		free(t);
 		return NULL;
 	}
-	/* a reader's port is a character device, never a file (see atmodem.c) */
-	{
-		struct stat st;
-
-		if (fstat(t->fd, &st) || !S_ISCHR(st.st_mode) || !isatty(t->fd)) {
-			log_err("%s: not a character device — not a serial port, not used", dev);
-			close(t->fd);
-			free(t);
-			return NULL;
-		}
+	/* a reader's port, never a file or somebody's terminal (rsim_port_fd_ok) */
+	if (!rsim_port_fd_ok(t->fd)) {
+		log_err("%s: not a serial port, or somebody's terminal (a console, a login) — not used", dev);
+		close(t->fd);
+		free(t);
+		return NULL;
 	}
 	fl = fcntl(t->fd, F_GETFL);
 	if (fl >= 0)

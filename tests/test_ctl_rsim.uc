@@ -660,6 +660,13 @@ function fake_ctx_foxconn(start, reflect)
 	// helper ssh_key calls must be declared above it (HW-found on 245)
 	let src = require('fs').readfile(sourcepath(0, true) + '/../ctl/rsim.uc') ?? '';
 
+	// no line ssh-key prints serves every reader (and every modem's card
+	// through the proxy): without a configured reader it names a placeholder
+	ok(index(src, 'authorized_line(pub.out, [])') < 0 && index(src, "hosts = { [want]: [] }") < 0,
+	   'ssh-key: never the line without specs');
+	ok(index(ctl.authorized_line('k', [ '<reader>' ]), "--serve '<reader>'") > 0,
+	   'ssh-key: the placeholder line names one reader, which matches none');
+
 	for (let f in [ 'readers_now', 'modems_now', 'ssh_hosts', 'authorized_line' ])
 		ok(index(src, 'function ' + f + '(') >= 0 && index(src, 'function ' + f + '(') < index(src, 'function ssh_key('),
 		   sprintf('ssh-key: %s is declared before ssh_key', f));

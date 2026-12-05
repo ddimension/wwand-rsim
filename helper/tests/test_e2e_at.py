@@ -18,6 +18,9 @@ import threading
 import time
 import tty
 
+# the card sits on a pseudo-terminal: rsim-card takes one only with this
+os.environ["RSIM_TEST_PTY"] = "1"
+
 BIN = sys.argv[1] if len(sys.argv) > 1 else "./rsim-card"
 checks = 0
 failures = 0

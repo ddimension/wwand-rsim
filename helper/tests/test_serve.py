@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as root:
     with open(fake, "w") as f:
         f.write("#!/bin/sh\necho \"wwandctl called: $*\"\n")
     os.chmod(fake, 0o755)
-    base_env = dict(os.environ, RSIM_TEST_SYSROOT=root, RSIM_TEST_WWANDCTL=fake)
+    base_env = dict(os.environ, RSIM_TEST_SYSROOT=root, RSIM_TEST_WWANDCTL=fake, RSIM_TEST_PTY="1")
     base_env.pop("SSH_ORIGINAL_COMMAND", None)
 
     def serve(cmd, *allow):
@@ -175,6 +175,23 @@ with tempfile.TemporaryDirectory() as root:
     env["RSIM_TEST_WWAND_LIST"] = "echo INJECTED"
     p = subprocess.run([BIN, "--serve"], input="", capture_output=True, text=True, timeout=30, env=env)
     check("INJECTED" not in p.stdout and '"done":true' in p.stdout, "ssh session: no test hook reaches the served call (%r)" % p.stdout[-200:])
+
+    # another login's terminal: never a reader, whatever the key allows —
+    # the pty only passes in these tests by RSIM_TEST_PTY, and not in SSH
+    env = dict(base_env, SSH_ORIGINAL_COMMAND="'rsim-card' 'at:%s'" % TTY)
+    env.pop("RSIM_TEST_PTY")
+    p = subprocess.run([BIN, "--serve", "at:*"], input="", capture_output=True, text=True, timeout=30, env=env)
+    check(p.returncode != 0 and "not served" in p.stderr, "a pty is refused as a reader (%r)" % p.stderr)
+    env = dict(base_env, SSH_CONNECTION="10.0.0.2 5000 10.0.0.1 22", SSH_ORIGINAL_COMMAND="'rsim-card' 'at:%s'" % TTY)
+    p = subprocess.run([BIN, "--serve", "at:*"], input="", capture_output=True, text=True, timeout=30, env=env)
+    check(p.returncode != 0 and "not served" in p.stderr, "ssh session: RSIM_TEST_PTY does not let a pty in (%r)" % p.stderr)
+    # the placeholder `wwandctl rsim ssh-key` prints for an unconfigured
+    # machine: serves nothing until it is replaced
+    p = serve("'rsim-card' 'at:/dev/ttyUSB2'", "<reader>")
+    check(p.returncode == 1 and "not served" in p.stderr, "the <reader> placeholder serves nothing (%r)" % p.stderr)
+    for dev in ("/dev/tty1", "/dev/ptmx", "/dev/console"):
+        p = serve("'rsim-card' 'at:%s'" % dev, "at:*")
+        check(p.returncode != 0 and "not served" in p.stderr, "%s is refused as a reader (%r)" % (dev, p.stderr))
 
     p = serve("rsim-card --list")
     check(p.returncode == 0 and '"done":true' in p.stdout, "no specs: every reader, plain words too")

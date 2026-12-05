@@ -200,12 +200,22 @@ reads what the SSH client asked for from `SSH_ORIGINAL_COMMAND`, splits it
 into words as a shell would for plain and quoted words (no expansion), and
 execs it only when it is `rsim-card [options] <reader>` with a reader one of
 the SPECs matches (fnmatch with `FNM_PATHNAME`: a `*` does not cross a `/`,
-so `at:/dev/ttyUSB*`, not `at:*`; no SPECs: any), `rsim-card --list`, or
+so `at:/dev/ttyUSB*`, not `at:*`; no SPECs: any — `wwandctl rsim ssh-key`
+never prints that form), `rsim-card --list`, or
 `wwandctl rsim proxy [options] <target>` with `wwand:<target>` matching (or
 its `--list`). With SPECs, both lists are cut down to the rows they match (a
 modem's card also by `wwand:<modem>`). A reader that names a path must be a
-serial port under `/dev` (`tty*`, `rfcomm*`, `pts/*`) — rsim-card's AT and
-Phoenix backends refuse anything that is not a tty themselves. An `rspro:`
+serial port, `/dev/tty<name>` (`ttyUSB`, `ttyACM`, `ttyS`, a vendor's
+`ttyXRUSB`…) or `/dev/rfcomm*`, and not somebody's terminal: never a
+`/dev/pts/N` (another login's session), a virtual console (`/dev/tty1`),
+`/dev/tty`, `/dev/console` or the console's own port (`/dev/ttyMSM0` on the
+Chateau). rsim-card's AT and Phoenix backends check the port they opened
+against the same rule themselves, `--serve` or not, and refuse one that a
+process holds as its controlling terminal on top — a getty on a second UART, a
+login on a USB serial console. rsim-card reads what arrives on its port and
+writes AT commands to it, so on somebody's terminal it would read the
+keystrokes typed there (a password at a `sudo` prompt) and write onto that
+screen. An `rspro:`
 reader is never served, whatever the SPECs say: its spec names a host and a
 port, so the SIM host would connect wherever the caller says, map a bank
 slot over that host's REST port and relay the card (a SIM bank is reached
@@ -223,6 +233,10 @@ modems is listed — the scanning router says which package is missing; its
 AT ports are listed as usual.
 
 ## Test hook
+
+`RSIM_TEST_PTY=1`: a `/dev/pts/N` passes the serial port rule, for the tests,
+whose cards and modems sit on `openpty()`. Like every `RSIM_TEST_` hook it
+counts for nothing inside an SSH session.
 
 `RSIM_TEST_MCTRL=<path>`: the Phoenix backend writes `RTS=0|1` / `DTR=0|1`
 lines to that file instead of driving the modem-control lines, and tolerates a
