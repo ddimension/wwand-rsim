@@ -18,6 +18,9 @@
 			},
 			"uci": [
 				"network"
+			],
+			"wwand-plugin": [
+				"rsim"
 			]
 		},
 		"write": {
@@ -42,7 +45,10 @@
 				"/usr/bin/wwandctl rsim test * --json": [
 					"exec"
 				]
-			}
+			},
+			"wwand-plugin": [
+				"rsim"
+			]
 		}
 	}
 }
