@@ -1831,7 +1831,7 @@ let off_ext = { rsim_fallback: 'local' };
 
 // --- the card's PIN, entered once when the card is offered ---------------------------
 // The shape the wwand#80 review asked for, plugin-side: AT+CPIN? over the core's
-// modem_at once the modem has the card; AT+CPIN=<pin> ONCE per card power-up,
+// modem_at once the modem has the card; AT+CPIN="<pin>" ONCE per card power-up,
 // latched before the command leaves; a refusal never again this session;
 // deps.retry_sim once the card took it.
 {
@@ -1859,14 +1859,14 @@ let off_ext = { rsim_fallback: 'local' };
 	client.fire('CONNECT_IND', { slot: 1 });
 	run_for(50);
 
-	eq(at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'pin: offered, and SIM PIN -> the configured PIN entered, once');
+	eq(at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'pin: offered, and SIM PIN -> the configured PIN entered, once');
 	eq(resumed, [ 'm0' ], 'pin: ...and the core asked to resume the modem that had waited for the card');
 
 	// a card power cycle genuinely re-arms the card's PIN: one fresh entry
 	at = [];
 	client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(50);
-	eq(at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'pin: a power cycle offers the card again -> one fresh entry');
+	eq(at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'pin: a power cycle offers the card again -> one fresh entry');
 
 	// READY: nothing of ours to enter
 	cpin_state = 'READY';
@@ -1898,7 +1898,7 @@ let off_ext = { rsim_fallback: 'local' };
 	at = [];
 	client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(50);
-	eq(at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'pin: the entry of its power cycle is sent — and refused');
+	eq(at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'pin: the entry of its power cycle is sent — and refused');
 	at = [];
 	client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(50);
@@ -1986,7 +1986,7 @@ let off_ext = { rsim_fallback: 'local' };
 	a.client.fire('CONNECT_IND', { slot: 1 });
 	run_for(60);
 
-	eq(a.at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'ledger: the session sends its one entry — and the card refuses it');
+	eq(a.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'ledger: the session sends its one entry — and the card refuses it');
 	let led = json(fs.readfile(LED) ?? '{}');
 	ok(led['89011234567890123421']?.pin == '2345', 'ledger: the refusal is persisted, keyed by the card\'s ICCID');
 	ok(length(filter(a.logs, (m) => index(m, 'never tried again') >= 0)) == 1,
@@ -2009,7 +2009,7 @@ let off_ext = { rsim_fallback: 'local' };
 	b.p.tick('m0', { ...EXT, pincode: '9999' });
 	b.client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(60);
-	eq(b.at, [ 'AT+CPIN?', 'AT+CPIN?', 'AT+CPIN=9999' ], 'ledger: a changed pin re-arms one fresh entry');
+	eq(b.at, [ 'AT+CPIN?', 'AT+CPIN?', 'AT+CPIN="9999"' ], 'ledger: a changed pin re-arms one fresh entry');
 	ok(json(fs.readfile(LED) ?? '{}')['89011234567890123421'] == null,
 	   'ledger: the successful entry forgets the old refusal');
 
@@ -2021,7 +2021,7 @@ let off_ext = { rsim_fallback: 'local' };
 	run_for(20);
 	c.client.fire('CONNECT_IND', { slot: 1 });
 	run_for(60);
-	eq(filter(c.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN=1111' ],
+	eq(filter(c.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN="1111"' ],
 	   'ledger: the card\'s wwand_sim pincode is entered, not the modem-wide one');
 
 	// the explicit way back in: pin_clear
@@ -2037,7 +2037,7 @@ let off_ext = { rsim_fallback: 'local' };
 	c.ok = true;
 	c.client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(60);
-	eq(filter(c.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN=1111', 'AT+CPIN=1111', 'AT+CPIN=1111' ],
+	eq(filter(c.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN="1111"', 'AT+CPIN="1111"', 'AT+CPIN="1111"' ],
 	   'ledger: after pin-clear the configured pin is tried again — once per power-up, as always (success, refusal, retry)');
 
 	// the one-shot force vouches past the ledger — and is consumed by the
@@ -2048,17 +2048,99 @@ let off_ext = { rsim_fallback: 'local' };
 	run_for(20);
 	d.client.fire('CONNECT_IND', { slot: 1 });
 	run_for(60);
-	eq(d.at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'ledger: (d) the first refusal');
+	eq(d.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'ledger: (d) the first refusal');
 	d.at = [];
 
 	d.p.ops.pin_force('m0', { ...EXT, pincode: '2345' }, {}, (e, r2) => { cleared = r2; });
 	d.client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(60);
-	eq(d.at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'ledger: pin-force buys exactly one entry past the refusal');
+	eq(d.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'ledger: pin-force buys exactly one entry past the refusal');
 	d.at = [];
 	d.client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(60);
 	eq(d.at, [], 'ledger: ...and is spent: the session latches, the next power-up sends nothing');
+
+	fs.unlink(LED);
+}
+
+// --- the ledger holds refusals only ---------------------------------------------
+// The ledger blocks a (card, PIN) pair across reboots, so only an answer that
+// says the CARD refused the PIN may go in: CME 16, CME 12 (that refusal spent
+// the last attempt), or a VERIFY carrying our PIN answered 63Cx in the APDU
+// stream. A timeout or a bare ERROR may never have reached the card — written
+// as a refusal, the right PIN would stay blocked for good.
+{
+	let LED = '/tmp/test-rsim-pin-ledger-only.json';
+
+	let run = (answer, opts) => {
+		fs.unlink(LED);
+
+		let r = { at: [], logs: [] };
+		let card = card_model();
+
+		card.answer = (d) => (substr(d, 0, 4) == '0020' && length(d) > 10) ? '63C2'
+			: card_model().answer(d);
+		r.reader = fake_reader(card);
+		r.client = fake_client();
+		r.p = rsim.create({
+			pin_settle_ms: 20, pin_ask_wait_ms: 20, pin_ledger: LED,
+			log: (l, m) => push(r.logs, l + ': ' + m),
+			sim_changed: () => null,
+			open_helper: r.reader.open_helper, helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (ref) => ({ modem: modem_obj(ref) }),
+			qmi_client: (ref, schema, cb) => cb(null, r.client),
+			qmi_release: (ref, c) => null,
+			now: () => 1000,
+			modem_at: (ref, cmd, cb) => {
+				push(r.at, cmd);
+
+				if (cmd == 'AT+CPIN?')
+					return cb(null, { lines: [ '+CPIN: SIM PIN', 'OK' ] });
+
+				// the modem's own VERIFY with the PIN, through the card,
+				// before its AT answer comes back
+				if (opts?.verify)
+					r.client.fire('APDU_IND', { slot: 1, apdu_id: 77, command: rsim.bytes('002000010832333435FFFFFFFF') });
+				uloop.timer(20, () => cb(answer, null));
+			},
+			retry_sim: () => null,
+		});
+		r.p.tick('m0', { ...EXT, pincode: opts?.pin ?? '2345' });
+		run_for(20);
+		r.client.fire('CONNECT_IND', { slot: 1 });
+		run_for(80);
+		r.led = json(fs.readfile(LED) ?? '{}');
+		r.client.fire('CARD_RESET_IND', { slot: 1 });
+		run_for(60);
+
+		return r;
+	};
+	let entries = (r) => filter(r.at, (x) => substr(x, 0, 8) == 'AT+CPIN=');
+	let refused = (r) => r.led['89011234567890123421']?.pin == '2345';
+
+	let a = run({ error: 'timeout' });
+	ok(!refused(a), 'ledger only: a timeout is not a refusal — nothing persisted');
+	eq(entries(a), [ 'AT+CPIN="2345"' ], 'ledger only: ...but not entered again this session');
+	ok(length(filter(a.logs, (m) => index(m, 'outcome is unknown') >= 0)) == 1,
+	   'ledger only: ...and the log says the outcome is unknown');
+
+	let b = run({ error: 'ERROR' });
+	ok(!refused(b), 'ledger only: a bare ERROR (a modem that wants another syntax) is not a refusal');
+
+	let c = run({ error: 'cme', code: '3' });
+	ok(!refused(c), 'ledger only: CME 3 (operation not allowed) is not a refusal');
+
+	let d = run({ error: 'cme', code: '12' });
+	ok(refused(d), 'ledger only: CME 12 (PUK required after the entry) is one');
+
+	let e = run({ error: 'cme', code: '16' });
+	ok(refused(e), 'ledger only: CME 16 (incorrect password) is one');
+
+	let f = run({ error: 'ERROR' }, { verify: true });
+	ok(refused(f), 'ledger only: a bare ERROR with our VERIFY answered 63Cx by the card is one');
+
+	let g = run(null, { pin: '23"45' });
+	eq(entries(g), [], 'pin syntax: a configured PIN that is not 4-8 digits is never put into an AT command');
 
 	fs.unlink(LED);
 }
@@ -2128,7 +2210,7 @@ let off_ext = { rsim_fallback: 'local' };
 	g2.client.fire('APDU_IND', { slot: 1, apdu_id: 51, command: rsim.bytes('00200081083132333435363738') });
 	run_for(60);
 
-	eq(g2.at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'guard: a refused PIN2 does not block the PIN1 entry');
+	eq(g2.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'guard: a refused PIN2 does not block the PIN1 entry');
 
 	fs.unlink(LED);
 }

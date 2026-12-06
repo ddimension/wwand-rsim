@@ -91,11 +91,15 @@ A remote card that needs its PIN: the PIN comes either from a
 `config wwand_sim` — the same per-card settings the core matches for its
 own unlock; a PIN bound to one card is never offered to another) or,
 for cards without a section, from the modem's own `option pincode`.
-Once the card is offered and `AT+CPIN?` answers `SIM PIN`, `AT+CPIN=<pin>`
-is sent **once per card power-up**. No entry is ever retried on an error
+Once the card is offered and `AT+CPIN?` answers `SIM PIN`, `AT+CPIN="<pin>"`
+is sent **once per card power-up** (a PIN that is not 4-8 digits is never
+sent). No entry is ever retried on an error
 that may have reached the card — each blind attempt burns one of the
-card's three, and the third ends in PUK. A refused entry (a wrong PIN)
-is **never tried again, by any later session or reboot either**: the
+card's three, and the third ends in PUK: whatever the answer, the session
+does not enter it again. A **refusal by the card** — `CME ERROR: 16`
+(incorrect password), `CME ERROR: 12` (the refusal spent the last
+attempt), or the modem's VERIFY with that PIN answered `63Cx` — is
+**never tried again, by any later session or reboot either**: the
 refusal is kept in a small ledger under `/etc/wwand/rsim/pin-refused`,
 keyed by the card's ICCID (or the reader, where no identity is known),
 holding the refused pin — the same secret the config carries, on the
@@ -103,7 +107,10 @@ same box. The next power-up with the *same* pin asks nothing and says so
 in the log and the status; a *changed* pin gets its own one chance, and
 `wwandctl rsim <modem> pin-clear` is the operator's explicit way back
 in. Without the ledger, every reboot would quietly spend another of
-the card's attempts on the same wrong PIN. A card asking for its PUK is
+the card's attempts on the same wrong PIN. Any other failure — a timeout,
+`CME ERROR: 3`, a bare `ERROR` — may never have reached the card, so it
+is logged as an unknown outcome and not written there: recorded as a
+refusal, the right PIN would stay blocked for good. A card asking for its PUK is
 never sent anything (unblock it off-router), and a card whose PIN is
 asked but none is configured for it is not guessed at. After a
 successful entry the plugin asks the core to resume a modem that had

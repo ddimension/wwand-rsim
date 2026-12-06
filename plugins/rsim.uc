@@ -2270,15 +2270,38 @@ function create(deps)
 				pin_ledger_save();
 			}
 
+			// 27.007 types <pin> as a string: quoted is the portable form.
+			// Digits only — anything else in the config would end up inside
+			// an AT command line
+			if (!match(p.pin, /^[0-9]{4,8}$/))
+				return log('err', sprintf('rsim %s: the configured PIN (%s) is not 4-8 digits — not entered', s.ref, p.from));
+
 			// ONE entry, latched before the command leaves: whatever comes
 			// back — OK, a refusal, nothing — this card power-up is done
 			s.pin_done = epoch;
-			deps.modem_at(s.ref, sprintf('AT+CPIN=%s', p.pin), (e2) => {
+			s.pin_entering = true;
+			s.pin_verify_refused = false;
+			deps.modem_at(s.ref, sprintf('AT+CPIN="%s"', p.pin), (e2) => {
+				s.pin_entering = false;
+
 				if (e2) {
-					// refused: a wrong PIN stays wrong; repeating it would
-					// burn the remaining attempts to PUK. Never again —
-					// this session, the next, and after a reboot (ledger)
+					// whatever it was, not again this session: the entry may
+					// have reached the card
 					s.pin_bad = true;
+
+					// The card REFUSED it: CME 16 (incorrect password), CME 12
+					// (the refusal spent the last attempt: PUK required), or
+					// a VERIFY with our PIN answered 63Cx in the APDU stream.
+					// Only that goes into the ledger, which blocks the pair
+					// across reboots. A timeout, CME 3/14 or a bare ERROR (a
+					// modem that wants another syntax) may never have reached
+					// the card: recorded as refused, the right PIN would stay
+					// blocked for good
+					let refusal = (e2.error == 'cme' && (+e2.code == 16 || +e2.code == 12)) || s.pin_verify_refused;
+
+					if (!refusal)
+						return log('warn', sprintf('rsim %s: the PIN entry failed (%s) — the outcome is unknown; not tried again until the card is offered anew',
+							s.ref, (e2.error == 'cme') ? sprintf('CME %s', e2.code) : e2.error));
 
 					let l = pin_ledger_of();
 
@@ -2286,7 +2309,8 @@ function create(deps)
 					pin_ledger_save();
 
 					return log('err', sprintf('rsim %s: the card%s REFUSED the configured PIN (%s) — never tried again; fix the pin, then `wwandctl rsim %s pin-clear`',
-						s.ref, s.card_iccid ? sprintf(' %s…', substr(iccid_digits(s.card_iccid), 0, 6)) : '', e2.error ?? 'refused', s.ref));
+						s.ref, s.card_iccid ? sprintf(' %s…', substr(iccid_digits(s.card_iccid), 0, 6)) : '',
+						(e2.error == 'cme') ? sprintf('CME %s', e2.code) : 'VERIFY 63Cx', s.ref));
 				}
 
 				log('notice', sprintf('rsim %s: the card\'s PIN entered (AT+CPIN)', s.ref));
@@ -2516,12 +2540,19 @@ function create(deps)
 			if ((a.command[1] ?? 0) == 0x20 && (a.command[3] ?? 0) <= 1) {
 				if (s.last_sw == '9000')
 					s.pin_count = 3;
-				else if (substr(s.last_sw, 0, 2) == '63')
+				else if (substr(s.last_sw, 0, 2) == '63') {
 					// 63Cx: the count is the LOW NIBBLE of SW2 (63C1 = one
 					// attempt left) — read as a NUMBER: hexdec() is a hex
 					// to BINARY string function here, and the whole SW2
 					// would read "C1" as 193 attempts
 					s.pin_count = int(substr(s.last_sw, 3, 1), 16);
+
+					// a VERIFY that carries a PIN (Lc > 0; without data it
+					// only asks the count) while ours is out: the card
+					// refused the PIN we entered
+					if (s.pin_entering && length(a.command) > 5)
+						s.pin_verify_refused = true;
+				}
 			}
 
 			for (let seg in segments(resp))
