@@ -274,7 +274,8 @@ let card_model = () => ({
 	present: true, atr: ATR, hang: false,
 	// SELECT MF / SELECT 2FE2 answer 9000 by default; READ BINARY (the
 	// power-up EF-ICCID read) answers an ICCID: 98 10 21 43 ... swaps to
-	// 011234567890123421 — the marker publishes once, later power-ups skip it
+	// 89011234567890123421 (10 swapped BCD bytes, no length byte) — the
+	// marker publishes once, later power-ups skip it
 	answer: (d) => (substr(d, 0, 10) == 'A0A4000002') ? '9F17'
 		: (d == '00B000000A') ? '981021436587092143129000'
 		: '9000',
@@ -356,7 +357,7 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	eq(map(filter(reader.lines, (l) => l.op == 'tpdu'), (l) => l.data),
 	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', 'A0A40000023F00', 'A0C0000017' ],
 	   'session: the TPDUs reach the card unchanged (the first three are the power-up EF-ICCID read)');
-	eq(modem_obj('m0').reader_card?.iccid, '011234567890123421',
+	eq(modem_obj('m0').reader_card?.iccid, '89011234567890123421',
 	   'session: the card\'s ICCID, read through the reader at power-up — the identity the core adopts');
 
 	client.fire('APDU_IND', { slot: 2, apdu_id: 13, command: rsim.bytes('A0F2000016') });
@@ -407,6 +408,82 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	   'card change: and again once the modem has its own card back');
 	changes = [];
 	eq(reader.closed, 1, 'leave: the helper is closed');
+}
+
+// --- the channel-read ICCID: decoded the way EF-ICCID is laid out -------------
+//
+// EF-ICCID is 10 swapped BCD bytes with no length byte, 'F'-padded. A first
+// decode dropped digits 1-2 and kept the F — on a real card the per-card PIN
+// binding never matched (HW-found 2026-11-21) — and a SELECT that failed after
+// a power cycle let the READ answer from another file and overwrite a good
+// identity (HW-found 2026-11-22). The fixture above holds 98 10 21 43 ..., the
+// card 89011234567890123421; the other shapes run on their own modems (the read
+// happens once per modem).
+{
+	// the read happens once the modem connects to the offered card
+	let chans = (answer) => {
+		let logs = [];
+		let t = { now: 1000 };
+		let reader = fake_reader({ ...card_model(), answer: answer });
+		let client = fake_client();
+		let p = rsim.create({
+			pin_ledger: MK_LEDGER,
+			log: (l, m) => push(logs, l + ': ' + m),
+			sim_changed: () => null,
+			open_helper: reader.open_helper,
+			helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (ref) => ({ modem: modem_obj(ref) }),
+			qmi_client: (ref, schema, cb) => cb(null, client),
+			qmi_release: (ref, c) => null,
+			now: () => t.now,
+		});
+		let connect = (ref) => {
+			p.tick(ref, EXT);
+			run_for(20);
+			client.fire('CONNECT_IND', { slot: 1 });
+			run_for(20);
+		};
+
+		return { logs: logs, reader: reader, connect: connect };
+	};
+
+	// a 19-digit card: digits 1-2 are the card's own, the F padding is gone
+	let a = chans((d) => (d == '00B000000A') ? '984405214365870921F39000' : '9000');
+
+	a.connect('mi19');
+	eq(modem_obj('mi19').reader_card?.iccid, '8944501234567890123',
+		'EF-ICCID: 98 44 05 21 43 65 87 09 21 F3 is 8944501234567890123');
+
+	// a SELECT that failed: the READ answers from whatever file is current,
+	// which is not an identity
+	let b = chans((d) => (d == '00A4000C022FE2') ? '6A82'
+			: (d == '00B000000A') ? '70FE29A1ACC0000000009000' : '9000');
+
+	b.connect('mfail');
+	eq(modem_obj('mfail').reader_card?.iccid, null,
+		'EF-ICCID: a failed SELECT publishes nothing');
+	eq(length(filter(b.logs, (m) => index(m, 'channel-read ICCID') >= 0)), 0,
+		'EF-ICCID: ...and the log does not claim one');
+
+	// every step answers 9000, but the bytes are not BCD digits
+	let c = chans((d) => (d == '00B000000A') ? '70FE29A1ACC0000000009000' : '9000');
+
+	c.connect('mgarb');
+	eq(modem_obj('mgarb').reader_card?.iccid, null,
+		'EF-ICCID: bytes that are not an ICCID publish nothing');
+	eq(length(filter(c.logs, (m) => index(m, 'warn: rsim mgarb: the EF-ICCID read answered something that is not an ICCID') >= 0)), 1,
+		'EF-ICCID: ...and the log says so, once');
+
+	// a known identity (the reader's info event) is not read again
+	let known = { iccid: '8944000000000000001', imsi: null };
+	let d = chans(card_model().answer);
+
+	modem_obj('mknown').reader_card = known;
+	d.connect('mknown');
+	eq(filter(d.reader.lines, (l) => l.op == 'tpdu'), [],
+		'EF-ICCID: no file operation goes to a card whose identity is known');
+	eq(modem_obj('mknown').reader_card?.iccid, known.iccid,
+		'EF-ICCID: the known identity stays');
 }
 
 // --- review findings (Codex, 2026-09-26) ------------------------------------------
@@ -1865,7 +1942,7 @@ let off_ext = { rsim_fallback: 'local' };
 
 	eq(a.at, [ 'AT+CPIN?', 'AT+CPIN=2345' ], 'ledger: the session sends its one entry — and the card refuses it');
 	let led = json(fs.readfile(LED) ?? '{}');
-	ok(led['011234567890123421']?.pin == '2345', 'ledger: the refusal is persisted, keyed by the card\'s ICCID');
+	ok(led['89011234567890123421']?.pin == '2345', 'ledger: the refusal is persisted, keyed by the card\'s ICCID');
 	ok(length(filter(a.logs, (m) => index(m, 'never tried again') >= 0)) == 1,
 	   'ledger: ...and the log says so, with the way out');
 
@@ -1887,13 +1964,13 @@ let off_ext = { rsim_fallback: 'local' };
 	b.client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(60);
 	eq(b.at, [ 'AT+CPIN?', 'AT+CPIN?', 'AT+CPIN=9999' ], 'ledger: a changed pin re-arms one fresh entry');
-	ok(json(fs.readfile(LED) ?? '{}')['011234567890123421'] == null,
+	ok(json(fs.readfile(LED) ?? '{}')['89011234567890123421'] == null,
 	   'ledger: the successful entry forgets the old refusal');
 
 	// the card's own binding wins: a wwand_sim section with a pincode is
 	// entered INSTEAD of the modem-wide one — one card's pin never reaches
 	// another card
-	let c = mkp({ now: 20000 }, { sim_sections: () => ({ wwsim_011234567890123421: { pincode: '1111' } }) });
+	let c = mkp({ now: 20000 }, { sim_sections: () => ({ wwsim_89011234567890123421: { pincode: '1111' } }) });
 	c.p.tick('m0', { ...EXT, pincode: '2345' });
 	run_for(20);
 	c.client.fire('CONNECT_IND', { slot: 1 });
@@ -1905,7 +1982,7 @@ let off_ext = { rsim_fallback: 'local' };
 	c.ok = false;
 	c.client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(60);
-	eq(json(fs.readfile(LED) ?? '{}')['011234567890123421']?.pin, '1111',
+	eq(json(fs.readfile(LED) ?? '{}')['89011234567890123421']?.pin, '1111',
 	   'ledger: the refused card-bound pin is persisted too');
 	let cleared = null;
 	c.p.ops.pin_clear('m0', { ...EXT, pincode: '2345' }, {}, (e, r2) => { cleared = r2; });

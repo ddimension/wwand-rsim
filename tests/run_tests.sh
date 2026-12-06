@@ -52,7 +52,7 @@ for t in "$TESTDIR"/test_*.uc; do
 	out=$(cd "$TESTDIR" && "$UCODE" -L "$MODPATH" -L "$WWAND_SRC/io/build-host/*.so" \
 		-L "$OVL/*.uc" "$t" 2>&1) || true
 	printf '%s\n' "$out"
-	printf '%s\n' "$out" | grep -qE '^test_[a-z_]+: [0-9]+ checks, 0 failures$' || rc=1
+	printf '%s\n' "$out" | grep -qE '^test_[a-z0-9_]+: [0-9]+ checks, 0 failures$' || rc=1
 done
 
 # the LuCI page, run in node against stand-ins for LuCI's modules
