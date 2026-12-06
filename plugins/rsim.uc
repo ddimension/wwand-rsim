@@ -2249,30 +2249,51 @@ function create(deps)
 				// 2FE2, READ BINARY 10 — the channel is transparent for file
 				// ops (proven: SELECT SW 9000 through every relay class).
 				let rd_iccid = (done) => {
-					s.rpc.call({ op: 'tpdu', data: '00A4000C023F00' }, (e1) => {
-						s.rpc.call({ op: 'tpdu', data: '00A4000C022FE2' }, (e2) => {
-							s.rpc.call({ op: 'tpdu', data: '00B000000A' }, (e3, r3) => {
-								let hex = r3?.data ?? '';
-								// SW 9000 + 10 data bytes = the ICCID
-								if (!e3 && length(hex) >= 24 && substr(hex, -4) == '9000') {
-									let raw = substr(hex, 0, 20);
-									// swap nibbles, drop the first (length) byte
-									let iccid = '';
-									for (let i = 2; i < length(raw); i += 2) {
-										iccid += substr(raw, i + 1, 1) + substr(raw, i, 1);
-									}
-									if (length(iccid) >= 18) {
-										publish_card(s.ref, { iccid: iccid, imsi: card.imsi ?? null });
-										s.card_iccid = iccid;
-										log('notice', sprintf('rsim %s: channel-read ICCID %s (EF-ICCID through the reader)', s.ref, iccid));
-									}
+				s.rpc.call({ op: 'tpdu', data: '00A4000C023F00' }, (e1, r1) => {
+					s.rpc.call({ op: 'tpdu', data: '00A4000C022FE2' }, (e2, r2) => {
+						s.rpc.call({ op: 'tpdu', data: '00B000000A' }, (e3, r3) => {
+							let hex = r3?.data ?? '';
+							// every step must answer 9000: after a card power
+							// cycle a SELECT can fail, and the READ then answers
+							// from whatever file was last selected. A read like
+							// that once overwrote a good identity (HW-found
+							// 2026-11-22): garbage never replaces a known card.
+							let sel_ok = (r) => substr(r?.data ?? '', -4) == '9000';
+
+							// SW 9000 + 10 data bytes = the ICCID
+							if (!e1 && !e2 && !e3 && sel_ok(r1) && sel_ok(r2) &&
+							    length(hex) >= 24 && substr(hex, -4) == '9000') {
+								let raw = substr(hex, 0, 20);
+								// EF-ICCID is 10 BCD bytes, left-aligned and
+								// 'F'-padded — there is NO length byte: the first
+								// byte is the ICCID's own digits 1-2. Swap every
+								// nibble pair, then strip the padding: 98 44 05 21
+								// 43 65 87 09 21 F3 is 8944501234567890123. The old
+								// decode skipped the first byte and kept the F, so
+								// the per-card PIN binding never matched on a real
+								// card (HW-found 2026-11-21).
+								let iccid = '';
+
+								for (let i = 0; i < length(raw); i += 2)
+									iccid += substr(raw, i + 1, 1) + substr(raw, i, 1);
+
+								iccid = replace(iccid, /F$/, '');
+
+								if (match(iccid, /^[0-9]{18,20}$/)) {
+									publish_card(s.ref, { iccid: iccid, imsi: card.imsi ?? null });
+									s.card_iccid = iccid;
+									log('notice', sprintf('rsim %s: channel-read ICCID %s (EF-ICCID through the reader)', s.ref, iccid));
 								}
-								done();
-							});
+								else if (length(iccid) >= 18)
+									log('warn', sprintf('rsim %s: the EF-ICCID read answered something that is not an ICCID (%s...) - the identity is not published',
+										s.ref, substr(iccid, 0, 6)));
+							}
+							done();
 						});
 					});
-				};
-				rd_iccid(() => null);
+				});
+			};
+			rd_iccid(() => null);
 			}
 
 			// a card power-up is the offering the PIN rule keys on (the
