@@ -88,7 +88,7 @@ below), and for Phoenix readers `rsim_clock` (kHz, 3579), `rsim_reset`
 
 A remote card that needs its PIN: the PIN comes either from a
 `wwand_sim` section bound to that card's ICCID (`option pincode` on
-`config wwand_sim` — the same per-card settings the core matches for its
+`config wwand_sim`, matched on its `option iccid` — the whole number, as the core matches it for its
 own unlock; a PIN bound to one card is never offered to another) or,
 for cards without a section, from the modem's own `option pincode`.
 Once the card is offered and `AT+CPIN?` answers `SIM PIN`, `AT+CPIN="<pin>"`

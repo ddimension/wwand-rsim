@@ -1715,17 +1715,23 @@ function create(deps)
 	// the wrong SIM is a real failure of the tooling elsewhere:
 	// openwrt/packages#28540). The modem-wide `pincode` stays the
 	// fallback for cards without a section of their own.
+	//
+	// Matched the way the core matches its sections (modem_common
+	// match_sim_override): the section's `option iccid`, the whole number,
+	// a trailing F tolerated. A prefix match would bind a section to every
+	// card that starts with its digits — ten of them are about one issuer
+	// — and the plugin and the core would disagree on which section a card
+	// is.
 	let pin_of = (s) => {
-		let id = iccid_digits(s.card_iccid);
+		let norm = (v) => replace(uc(sprintf('%s', v ?? '')), /F+$/, '');
+		let id = norm(s.card_iccid);
 
-		if (length(id) >= 10)
-			for (let name, sec in sim_sections()) {
-				let sid = iccid_digits(sec?.iccid ?? name);
-
-				if (sec?.pincode && length(sid) >= 10 &&
-				    (sid == id || index(id, sid) == 0 || index(sid, id) == 0))
-					return { pin: sprintf('%s', sec.pincode), from: sprintf('wwand_sim %s', name) };
-			}
+		if (id != '')
+			for (let name, sec in sim_sections())
+				if (sec?.iccid != null && norm(sec.iccid) == id)
+					return sec.pincode
+						? { pin: sprintf('%s', sec.pincode), from: sprintf('wwand_sim %s', name) }
+						: (pins[s.ref] ? { pin: sprintf('%s', pins[s.ref]), from: 'pincode' } : null);
 
 		return pins[s.ref] ? { pin: sprintf('%s', pins[s.ref]), from: 'pincode' } : null;
 	};

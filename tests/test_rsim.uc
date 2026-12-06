@@ -2016,13 +2016,31 @@ let off_ext = { rsim_fallback: 'local' };
 	// the card's own binding wins: a wwand_sim section with a pincode is
 	// entered INSTEAD of the modem-wide one — one card's pin never reaches
 	// another card
-	let c = mkp({ now: 20000 }, { sim_sections: () => ({ wwsim_89011234567890123421: { pincode: '1111' } }) });
+	let c = mkp({ now: 20000 }, { sim_sections: () => ({
+		// a section of another card of the same issuer: its pin is not this card's
+		wwsim_8901123456: { iccid: '8901123456', pincode: '4444' },
+		wwsim_89011234567890123421: { iccid: '89011234567890123421', pincode: '1111' },
+	}) });
 	c.p.tick('m0', { ...EXT, pincode: '2345' });
 	run_for(20);
 	c.client.fire('CONNECT_IND', { slot: 1 });
 	run_for(60);
 	eq(filter(c.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN="1111"' ],
 	   'ledger: the card\'s wwand_sim pincode is entered, not the modem-wide one');
+
+	// only another card of the issuer has a section: its pin never reaches
+	// this card (a 10-digit prefix is about one issuer) — the modem-wide one does
+	{
+		fs.unlink(LED);
+		let e = mkp({ now: 30000 }, { sim_sections: () => ({ wwsim_x: { iccid: '8901123456', pincode: '4444' } }) });
+		e.p.tick('m0', { ...EXT, pincode: '2345' });
+		run_for(20);
+		e.client.fire('CONNECT_IND', { slot: 1 });
+		run_for(60);
+		eq(filter(e.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN="2345"' ],
+		   'pin binding: a section whose iccid is only a prefix of the card\'s is not the card\'s');
+		e.p.stop?.();
+	}
 
 	// the explicit way back in: pin_clear
 	c.ok = false;
