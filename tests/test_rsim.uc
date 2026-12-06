@@ -252,7 +252,8 @@ function fake_reader(card)
 					ans = r.card.hang ? null : { ok: true, data: r.card.answer(req.data) };
 
 				if (ans)
-					uloop.timer((req.op == 'power_up') ? (r.card.up_delay ?? 0) : 0,
+					uloop.timer((req.op == 'power_up') ? (r.card.up_delay ?? 0)
+						: (req.op == 'tpdu') ? (r.card.tpdu_delay ?? 0) : 0,
 						() => on_line(sprintf('%J', ans)));
 			},
 			close: () => { r.closed++; },
@@ -355,8 +356,8 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	eq(answers[0].args.info, { total: 2, offset: 0 }, 'session: in one segment');
 	eq(answers[0].args.status, 0, 'session: status success');
 	eq(map(filter(reader.lines, (l) => l.op == 'tpdu'), (l) => l.data),
-	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', 'A0A40000023F00', 'A0C0000017' ],
-	   'session: the TPDUs reach the card unchanged (the first three are the power-up EF-ICCID read)');
+	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C023F00', 'A0A40000023F00', 'A0C0000017' ],
+	   'session: the TPDUs reach the card unchanged (the first four are the power-up EF-ICCID read)');
 	eq(modem_obj('m0').reader_card?.iccid, '89011234567890123421',
 	   'session: the card\'s ICCID, read through the reader at power-up — the identity the core adopts');
 
@@ -484,6 +485,51 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 		'EF-ICCID: no file operation goes to a card whose identity is known');
 	eq(modem_obj('mknown').reader_card?.iccid, known.iccid,
 		'EF-ICCID: the known identity stays');
+}
+
+// --- the channel-read ICCID and the modem: one basic channel, one at a time ------
+//
+// The modem's APDUs and the read share the card's basic channel, whose current
+// file is one per channel. Offered the card before the read is done, the
+// modem's first SELECT could land between our SELECT 2FE2 and READ BINARY (the
+// READ then answers from the modem's file), and ours would move the modem's.
+{
+	let wire = [];
+	let reader = fake_reader({ ...card_model(), tpdu_delay: 10,
+		answer: (d) => { push(wire, 'card:' + d); return card_model().answer(d); } });
+	let client = fake_client({ wire: wire });
+	let p = rsim.create({
+		pin_ledger: MK_LEDGER,
+		log: () => null,
+		sim_changed: () => null,
+		open_helper: reader.open_helper,
+		helper_path: '/usr/lib/wwand/rsim-card',
+		modem_of: (ref) => ({ modem: modem_obj(ref) }),
+		qmi_client: (ref, schema, cb) => cb(null, client),
+		qmi_release: (ref, c) => null,
+		now: () => 1000,
+	});
+
+	client.tag = 'modem';
+	p.tick('mrace', EXT);
+	run_for(20);
+	client.fire('CONNECT_IND', { slot: 1 });
+	// an APDU the modem sends while the read is still running (a modem
+	// that does not wait for the ATR, or a stale one): it waits its turn
+	run_for(5);
+	client.fire('APDU_IND', { slot: 1, apdu_id: 1, command: rsim.bytes('A0A40000027F20') });
+	run_for(100);
+
+	let cards = filter(wire, (w) => substr(w, 0, 5) == 'card:');
+	let last_read = index(wire, 'card:00B000000A') + 1;
+
+	eq(slice(cards, 0, 5), [ 'card:00A4000C023F00', 'card:00A4000C022FE2', 'card:00B000000A', 'card:00A4000C023F00', 'card:A0A40000027F20' ],
+	   'EF-ICCID read: SELECT MF, SELECT 2FE2, READ BINARY, SELECT MF again — and the modem APDU sent meanwhile only after them');
+	ok(index(wire, 'modem:5') > last_read,
+	   'EF-ICCID read: the card reaches the modem (its ATR) only once the read is done');
+	eq(modem_obj('mrace').reader_card?.iccid, '89011234567890123421',
+	   'EF-ICCID read: ...and the identity is the card\'s');
+	p.stop?.();
 }
 
 // --- review findings (Codex, 2026-09-26) ------------------------------------------
@@ -838,7 +884,7 @@ function sap_donor(log)
 	eq(filter(donor.sent, (x) => x.name == 'SAP_CONNECTION'), [], 'apdu donor: no SIM Access link');
 	ok(length(filter(donor.sent, (x) => x.name == 'GET_ATR')) >= 1, 'apdu donor: the ATR the donor reports');
 	eq(map(filter(donor.sent, (x) => x.name == 'SEND_APDU'), (x) => rsim.hexs(x.args?.apdu)),
-	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', 'A0B0000002' ],
+	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C023F00', 'A0B0000002' ],
 	   'apdu donor: the command goes through SEND_APDU unchanged (after the power-up EF-ICCID read)');
 	eq(rsim.hexs(filter(target.sent, (x) => x.name == 'APDU')[0]?.args?.response), '9000',
 	   'apdu donor: and its answer back to the target');
@@ -888,7 +934,7 @@ function sap_donor(log)
 		target.fire('APDU_IND', { slot: 1, apdu_id: 9, command: rsim.bytes('A0B0000002') });
 		run_for(50);
 
-		eq(at_log, [ 'AT+CSIM=14,"00A4000C023F00"', 'AT+CSIM=14,"00A4000C022FE2"', 'AT+CSIM=10,"00B000000A"',
+		eq(at_log, [ 'AT+CSIM=14,"00A4000C023F00"', 'AT+CSIM=14,"00A4000C022FE2"', 'AT+CSIM=10,"00B000000A"', 'AT+CSIM=14,"00A4000C023F00"',
 		             'AT+CSIM=10,"A0B0000002"' ],
 		   sprintf('at donor (%s): the command goes over AT+CSIM (after the power-up EF-ICCID read)', variant));
 		eq(rsim.hexs(filter(target.sent, (x) => x.name == 'APDU')[0]?.args?.response), '9000',
@@ -1506,7 +1552,7 @@ let off_ext = { rsim_fallback: 'local' };
 
 			let ans = filter(target.sent, (x) => x.name == 'APDU');
 
-			eq(sent, [ 'AT+CSIM=14,"00A4000C023F00"', 'AT+CSIM=14,"00A4000C022FE2"', 'AT+CSIM=10,"00B000000A"',
+			eq(sent, [ 'AT+CSIM=14,"00A4000C023F00"', 'AT+CSIM=14,"00A4000C022FE2"', 'AT+CSIM=10,"00B000000A"', 'AT+CSIM=14,"00A4000C023F00"',
 			           'AT+CSIM=14,"00A40004023F00"' ],
 			   'NCM donor, auto: the command goes over AT+CSIM (after the power-up EF-ICCID read)');
 			eq(rsim.hexs(ans[0]?.args?.response), '9000', 'NCM donor, auto: ...and its answer back to the target');

@@ -2317,6 +2317,9 @@ function create(deps)
 	// a power-up still on its way when a power-down (or a disconnect) comes
 	// in must not answer afterwards with an ATR the modem no longer wants.
 	// The helper runs them in order; `card_gen` decides whose answer counts.
+	// forward: card_up holds the modem's APDUs while its ICCID read runs
+	let pump_apdu;
+
 	let card_up = (s, op) => {
 		let gen = ++s.card_gen;
 
@@ -2340,14 +2343,10 @@ function create(deps)
 			s.state = 'powered';
 			s.powered_at ??= now();
 
-			// bench patch 2026-11-15 (phone relays): a reader that sends no
-			// info event (SapRelay over TCP, the BT helper) never sets the
-			// card identity, so the core's synth unlock never fires even
-			// though the card is demonstrably powered and serving APDUs.
-			// Push the marker AND read EF-ICCID through the channel — the
-			// ICCID identifies the card to the core (identity adoption and
-			// per-SIM matching) without which the daemon wedges REGISTERING
-			// with empty identity.
+			// A reader that sends no info event (a phone relay, the BT
+			// helper) gives the card no identity, and without one the core
+			// never adopts the card: the modem stays REGISTERING with an
+			// empty identity. The ICCID is read through the channel then.
 			let m = deps.modem_of?.(s.ref)?.modem;
 			let card = m?.reader_card ?? { iccid: null, imsi: null };
 
@@ -2358,72 +2357,104 @@ function create(deps)
 
 			publish_card(s.ref, card);
 
-			if (card.iccid == null) {
-				// EF-ICCID read via the channel: SELECT MF (3F00), SELECT
-				// 2FE2, READ BINARY 10 — the channel is transparent for file
-				// ops (proven: SELECT SW 9000 through every relay class).
-				let rd_iccid = (done) => {
-				s.rpc.call({ op: 'tpdu', data: '00A4000C023F00' }, (e1, r1) => {
-					s.rpc.call({ op: 'tpdu', data: '00A4000C022FE2' }, (e2, r2) => {
-						s.rpc.call({ op: 'tpdu', data: '00B000000A' }, (e3, r3) => {
-							let hex = r3?.data ?? '';
-							// every step must answer 9000: after a card power
-							// cycle a SELECT can fail, and the READ then answers
-							// from whatever file was last selected. A read like
-							// that once overwrote a good identity (HW-found
-							// 2026-11-22): garbage never replaces a known card.
-							let sel_ok = (r) => substr(r?.data ?? '', -4) == '9000';
+			// the card goes to the modem only once the read is done: the
+			// modem's APDUs and ours share the card's basic channel, whose
+			// current file is one per channel — a modem SELECT landing
+			// between our SELECT and READ would make the READ answer from
+			// the modem's file, and ours would move the modem's
+			let offer = () => {
+				// a card power-up is the offering the PIN rule keys on (the
+				// card re-arms its PIN each time); nothing configured -> a no-op
+				pin_offer(s);
 
-							// SW 9000 + 10 data bytes = the ICCID
-							if (!e1 && !e2 && !e3 && sel_ok(r1) && sel_ok(r2) &&
-							    length(hex) >= 24 && substr(hex, -4) == '9000') {
-								let raw = substr(hex, 0, 20);
-								// EF-ICCID is 10 BCD bytes, left-aligned and
-								// 'F'-padded — there is NO length byte: the first
-								// byte is the ICCID's own digits 1-2. Swap every
-								// nibble pair, then strip the padding: 98 44 05 21
-								// 43 65 87 09 21 F3 is 8944501234567890123. The old
-								// decode skipped the first byte and kept the F, so
-								// the per-card PIN binding never matched on a real
-								// card (HW-found 2026-11-21).
-								let iccid = '';
+				log('notice', sprintf('rsim %s: card %s, ATR %s', s.ref,
+					(op == 'reset') ? 'reset' : 'powered up', s.atr));
+				event(s, EV_CARD_RESET, { atr: bytes(s.atr) });
+			};
 
-								for (let i = 0; i < length(raw); i += 2)
-									iccid += substr(raw, i + 1, 1) + substr(raw, i, 1);
+			if (card.iccid != null)
+				return offer();
 
-								iccid = replace(iccid, /F$/, '');
+			// SELECT MF, SELECT EF-ICCID (2FE2), READ BINARY 10, then
+			// SELECT MF again: a selected DF has no current EF (ISO/IEC
+			// 7816-4 7.1.1), so the modem finds the card as an ATR leaves
+			// it. Each step must answer 9000: after a card power cycle a
+			// SELECT can fail, and a READ then answers from whatever file
+			// was current — such a read once replaced a good identity
+			// (HW-found 2026-11-22).
+			let steps = [ '00A4000C023F00', '00A4000C022FE2', '00B000000A' ];
+			let answers = [];
+			let gone = () => s.state == 'failed' || s.card_gen != gen;
+			let finish = () => {
+				// only this read's hold: a later power-up runs its own
+				if (s.reading == gen)
+					s.reading = null;
+				if (gone())
+					return pump_apdu(s);
 
-								if (match(iccid, /^[0-9]{18,20}$/)) {
-									publish_card(s.ref, { iccid: iccid, imsi: card.imsi ?? null });
-									s.card_iccid = iccid;
-									log('notice', sprintf('rsim %s: channel-read ICCID %s (EF-ICCID through the reader)', s.ref, iccid));
-								}
-								else if (length(iccid) >= 18)
-									log('warn', sprintf('rsim %s: the EF-ICCID read answered something that is not an ICCID (%s...) - the identity is not published',
-										s.ref, substr(iccid, 0, 6)));
-							}
-							done();
-						});
-					});
+				let hex = answers[2] ?? '';
+
+				if (length(answers) == 3 && length(hex) >= 24) {
+					// EF-ICCID is 10 swapped-BCD bytes, 'F'-padded, with no
+					// length byte (ETSI TS 102 221 13.2): 98 44 05 21 43 65
+					// 87 09 21 F3 is 8944501234567890123
+					let raw = substr(hex, 0, 20);
+					let iccid = '';
+
+					for (let i = 0; i < length(raw); i += 2)
+						iccid += substr(raw, i + 1, 1) + substr(raw, i, 1);
+
+					iccid = replace(iccid, /F+$/, '');
+
+					if (match(iccid, /^[0-9]{18,20}$/)) {
+						publish_card(s.ref, { iccid: iccid, imsi: card.imsi ?? null });
+						s.card_iccid = iccid;
+						log('notice', sprintf('rsim %s: channel-read ICCID %s (EF-ICCID through the reader)', s.ref, iccid));
+					}
+					else
+						log('warn', sprintf('rsim %s: the EF-ICCID read answered something that is not an ICCID (%s...) — the identity is not published',
+							s.ref, substr(iccid, 0, 6)));
+				}
+
+				offer();
+				pump_apdu(s);
+			};
+			let step;
+
+			step = (i) => {
+				s.rpc.call({ op: 'tpdu', data: (i < length(steps)) ? steps[i] : '00A4000C023F00' }, (e, r) => {
+					if (gone())
+						return finish();
+
+					let ok = !e && substr(r?.data ?? '', -4) == '9000';
+
+					// the MF re-select runs whatever the read gave
+					if (i < length(steps)) {
+						if (ok)
+							push(answers, r.data);
+						else
+							answers = [];
+					}
+
+					if (i < length(steps) && ok)
+						return step(i + 1);
+					if (i < length(steps))
+						return step(length(steps));
+
+					finish();
 				});
 			};
-			rd_iccid(() => null);
-			}
 
-			// a card power-up is the offering the PIN rule keys on (the
-			// card re-arms its PIN each time); nothing configured -> a no-op
-			pin_offer(s);
-
-			log('notice', sprintf('rsim %s: card %s, ATR %s', s.ref,
-				(op == 'reset') ? 'reset' : 'powered up', s.atr));
-			event(s, EV_CARD_RESET, { atr: bytes(s.atr) });
+			// held apart from `busy`, which is the APDU pump's own: the
+			// read must not depend on how the pump uses it
+			s.reading = gen;
+			step(0);
 		});
 	};
 
 	// APDUs go to the card one at a time, in the order the modem sent them
-	let pump_apdu;
 	pump_apdu = (s) => {
-		if (s.busy || !length(s.queue) || s.state == 'failed' || !s.rpc)
+		if (s.busy || s.reading != null || !length(s.queue) || s.state == 'failed' || !s.rpc)
 			return;
 
 		let a = shift(s.queue);
