@@ -12,6 +12,24 @@ import { eq, ok, done } from './lib/check.uc';
 
 let rsim = require('wwand.plugins.rsim');
 
+// the core's card-identity interface (daemon.uc deps.reader_card), on the
+// modem object each instance's modem_of hands out
+{
+	let create0 = rsim.create;
+
+	rsim.create = (d) => create0({
+		reader_card: (ref, card) => {
+			let m = d.modem_of?.(ref)?.modem;
+
+			if (!m)
+				return false;
+			m.reader_card = card;
+			return true;
+		},
+		...d,
+	});
+}
+
 // one modem object per name, like the daemon's: the plugin tells a restarted
 // modem by a different object, so a stub handing out a fresh one per call
 // would look like a modem restarting on every look
@@ -530,6 +548,36 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	eq(modem_obj('mrace').reader_card?.iccid, '89011234567890123421',
 	   'EF-ICCID read: ...and the identity is the card\'s');
 	p.stop?.();
+}
+
+// --- a core without the card-identity interface ----------------------------------
+// The modem object is the daemon's: without deps.reader_card the identity is
+// not written onto it from here; the log says once what is missing.
+{
+	let logs = [];
+	let reader = fake_reader(card_model());
+	let client = fake_client();
+	let p = rsim.create({
+		reader_card: null,
+		pin_ledger: MK_LEDGER,
+		log: (l, m) => push(logs, l + ': ' + m),
+		sim_changed: () => null,
+		open_helper: reader.open_helper,
+		helper_path: '/usr/lib/wwand/rsim-card',
+		modem_of: (ref) => ({ modem: modem_obj(ref) }),
+		qmi_client: (ref, schema, cb) => cb(null, client),
+		qmi_release: (ref, c) => null,
+		now: () => 1000,
+	});
+
+	p.tick('mnoseam', EXT);
+	run_for(20);
+	client.fire('CONNECT_IND', { slot: 1 });
+	run_for(60);
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(60);
+	eq(modem_obj('mnoseam').reader_card, null, 'no deps.reader_card: the daemon\'s modem object is left alone');
+	eq(length(filter(logs, (m) => index(m, 'no deps.reader_card') >= 0)), 1, 'no deps.reader_card: ...and the log says so, once');
 }
 
 // --- review findings (Codex, 2026-09-26) ------------------------------------------
@@ -1989,6 +2037,8 @@ let off_ext = { rsim_fallback: 'local' };
 	eq(a.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'ledger: the session sends its one entry — and the card refuses it');
 	let led = json(fs.readfile(LED) ?? '{}');
 	ok(led['89011234567890123421']?.pin == '2345', 'ledger: the refusal is persisted, keyed by the card\'s ICCID');
+	eq(fs.stat(LED)?.mode & 0077, 0, 'ledger: the file holding the PIN is readable by its owner only');
+	ok(!fs.access(LED + '.new'), 'ledger: ...written in full before it replaces the old one');
 	ok(length(filter(a.logs, (m) => index(m, 'never tried again') >= 0)) == 1,
 	   'ledger: ...and the log says so, with the way out');
 

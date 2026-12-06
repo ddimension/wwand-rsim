@@ -1696,16 +1696,28 @@ function create(deps)
 		// EEXIST — tolerate it)
 		try { fs.mkdir(replace(PIN_LEDGER, /\/[^/]*$/, '')); } catch (e) { }
 
+		// it holds the refused PIN, the same secret as the config: readable
+		// by root only, like /etc/config/network on OpenWrt. Made private
+		// while still empty, then renamed over the old one, so no reader
+		// ever sees it with the umask's 0644 or half written
 		try {
-			fs.writefile(PIN_LEDGER, sprintf('%J', pin_ledger_of()));
+			let tmp = PIN_LEDGER + '.new';
+			let f = fs.open(tmp, 'w');
+
+			if (!f)
+				die(fs.error());
+			fs.chmod(tmp, 0600);
+			f.write(sprintf('%J', pin_ledger_of()));
+			f.close();
+			if (!fs.rename(tmp, PIN_LEDGER))
+				die(fs.error());
 		}
 		catch (e) {
 			log('warn', sprintf('rsim: the refused-PIN ledger could not be written (%s) — the pair is refused for this session only', e));
 		}
 	};
 
-	// The digits of an ICCID (section names are wwsim_<iccid>; the card
-	// read is 18-20 digits) — the identity a PIN binds to
+	// The digits of an ICCID — the ledger's key for a card
 	let iccid_digits = (v) => replace(sprintf('%s', v ?? ''), /[^0-9]/g, '');
 
 	// The PIN for the card this modem is being offered: the card's own
@@ -2140,21 +2152,24 @@ function create(deps)
 			}, { no_recovery: true });
 	};
 
-	// The identity of the card this modem runs remotely, published the
-	// core's way where it has the seam (deps.reader_card, the documented
-	// plugin card-identity interface) and straight onto the modem object
-	// where it does not — the core's sim.uc unlock/read_identity read
-	// modem.reader_card either way.
+	// The identity of the card this modem runs remotely, published through
+	// the core's card-identity interface (deps.reader_card): the core's
+	// unlock and identity reads (sim.uc) adopt it for a card that never
+	// appears in the modem's own UIM slots. Never written onto the modem
+	// object from here — that object is the daemon's, and its shape is the
+	// core's to change. A core without the interface (older than
+	// ddimension/wwand#97) gets no identity, and says so once.
+	let card_seam_missing = false;
 	let publish_card = (ref, card) => {
 		if (deps.reader_card)
 			return deps.reader_card(ref, card);
 
-		let m = deps.modem_of?.(ref)?.modem;
+		if (card != null && !card_seam_missing) {
+			card_seam_missing = true;
+			log('err', 'rsim: this wwand cannot take a remote card\'s identity (it has no deps.reader_card) — update wwand');
+		}
 
-		if (m)
-			m.reader_card = card;
-
-		return !!m;
+		return false;
 	};
 
 	// The PIN entry for the card this modem runs remotely — the half of the
@@ -2691,13 +2706,12 @@ function create(deps)
 				delete i.sim;
 				s.reader_info = i;
 
-				// bench patch (2026-11-14, router→router lending): publish the
-				// reader's card identity. The modem's own identity reads (UIM
-				// EF, DMS cache, AT) cannot see a card that rides a reader
-				// session — it never appears in the modem's UIM slots
-				// (HW-proven: `wwandctl slots` shows the active remote slot
-				// as absent while its APDU session runs). sim.uc's unlock
-				// and read_identity consult this to let a reader card through.
+				// the reader's card identity, for the core: the modem's own
+				// identity reads (UIM EF, DMS cache, AT) cannot see a card
+				// that rides a reader session — it never appears in the
+				// modem's UIM slots (`wwandctl slots` shows the active remote
+				// slot as absent while its APDU session runs; RG502Q-EA,
+				// 2026-11-14). sim.uc's unlock and read_identity adopt it.
 				publish_card(ref, { iccid: i.iccid ?? null, imsi: i.imsi ?? null });
 				s.card_iccid = (i.iccid != null && i.iccid != '') ? sprintf('%s', i.iccid) : s.card_iccid;
 
@@ -2959,8 +2973,8 @@ function create(deps)
 		s.state = 'failed';
 		s.queue = [];
 
-		// bench patch (2026-11-14): the reader card is gone — withdraw the
-		// identity the plugin published (see the info event handler)
+		// the reader card is gone: withdraw the identity published for it,
+		// or the core would keep adopting a card the modem no longer has
 		publish_card(s.ref, null);
 
 		let c = s.client;

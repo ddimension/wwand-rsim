@@ -114,7 +114,10 @@ refusal, the right PIN would stay blocked for good. A card asking for its PUK is
 never sent anything (unblock it off-router), and a card whose PIN is
 asked but none is configured for it is not guessed at. After a
 successful entry the plugin asks the core to resume a modem that had
-stopped for want of a card (`deps.retry_sim`). Hardware-proven
+stopped for want of a card (`deps.retry_sim`). The card's identity
+reaches the core through `deps.reader_card`; both need wwand 1.10.0_pre44
+or later (ddimension/wwand#97) — an older core gets no identity for a
+remote card, and the log says so. Hardware-proven
 2026-11-21 on the bench chain (a Pixel 10's PIN-enabled SIM over
 Bluetooth SAP to an NR7101/RG502Q-EA): one entry per card power-up
 across three offerings, HOME registration on the card's network, the

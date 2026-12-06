@@ -732,4 +732,11 @@ function fake_ctx_foxconn(start, reflect)
 	eq(ctl.test_source({}, [ 'rspro:bank.lan:0/1:0' ], sys), 1, 'test: port 0 is no SIM bank spec');
 }
 
+// the help is printed one entry per line: a raw newline or tab inside an entry
+// runs two commands together
+{
+	eq(filter(ctl.help, (h) => match(h, /[\n\t]/)), [], 'help: no entry carries a newline or a tab');
+	ok(length(filter(ctl.help, (h) => index(h, 'pin-force') >= 0)) == 1, 'help: pin-force has its own entry');
+}
+
 done('test_ctl_rsim');
