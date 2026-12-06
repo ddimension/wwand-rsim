@@ -1700,19 +1700,23 @@ function create(deps)
 		// by root only, like /etc/config/network on OpenWrt. Made private
 		// while still empty, then renamed over the old one, so no reader
 		// ever sees it with the umask's 0644 or half written
-		try {
-			let tmp = PIN_LEDGER + '.new';
-			let f = fs.open(tmp, 'w');
+		let tmp = PIN_LEDGER + '.new';
 
-			if (!f)
+		try {
+			// created 0600 (open's third argument; chmod again for a .new
+			// left over with another mode)
+			let f = fs.open(tmp, 'w', 0600);
+
+			if (!f || !fs.chmod(tmp, 0600))
 				die(fs.error());
-			fs.chmod(tmp, 0600);
-			f.write(sprintf('%J', pin_ledger_of()));
-			f.close();
+			if (f.write(sprintf('%J', pin_ledger_of())) == null || !f.close())
+				die(fs.error());
 			if (!fs.rename(tmp, PIN_LEDGER))
 				die(fs.error());
 		}
 		catch (e) {
+			// never leave the secret behind in a half-written file
+			fs.unlink(tmp);
 			log('warn', sprintf('rsim: the refused-PIN ledger could not be written (%s) — the pair is refused for this session only', e));
 		}
 	};
@@ -2302,6 +2306,9 @@ function create(deps)
 			s.pin_done = epoch;
 			s.pin_entering = true;
 			s.pin_verify_refused = false;
+			// what a VERIFY carrying this PIN sends: its digits in ASCII,
+			// 'FF'-padded to 8 bytes (ETSI TS 102 221 9.5.1)
+			s.pin_verify_data = substr(hexs(map(split(p.pin, ''), (c) => ord(c))) + 'FFFFFFFFFFFFFFFF', 0, 16);
 			deps.modem_at(s.ref, sprintf('AT+CPIN="%s"', p.pin), (e2) => {
 				s.pin_entering = false;
 
@@ -2568,10 +2575,12 @@ function create(deps)
 					// would read "C1" as 193 attempts
 					s.pin_count = int(substr(s.last_sw, 3, 1), 16);
 
-					// a VERIFY that carries a PIN (Lc > 0; without data it
-					// only asks the count) while ours is out: the card
-					// refused the PIN we entered
-					if (s.pin_entering && length(a.command) > 5)
+					// a VERIFY carrying the PIN we entered, while that entry
+					// is out: the card refused it. Compared byte for byte —
+					// a VERIFY of some other PIN (the modem's cached one)
+					// says nothing about ours; one without data only asks
+					// the count
+					if (s.pin_entering && uc(hexs(slice(a.command, 5, 5 + (a.command[4] ?? 0)))) == s.pin_verify_data)
 						s.pin_verify_refused = true;
 				}
 			}

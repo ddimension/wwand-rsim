@@ -90,7 +90,7 @@ A remote card that needs its PIN: the PIN comes either from a
 `wwand_sim` section bound to that card's ICCID (`option pincode` on
 `config wwand_sim`, matched on its `option iccid` — the whole number, as the core matches it for its
 own unlock; a PIN bound to one card is never offered to another) or,
-for cards without a section, from the modem's own `option pincode`.
+for cards without a section or whose section has no pincode, from the modem's own `option pincode` (the core's precedence too).
 Once the card is offered and `AT+CPIN?` answers `SIM PIN`, `AT+CPIN="<pin>"`
 is sent **once per card power-up** (a PIN that is not 4-8 digits is never
 sent). No entry is ever retried on an error

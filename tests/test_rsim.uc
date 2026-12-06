@@ -2207,6 +2207,9 @@ let off_ext = { rsim_fallback: 'local' };
 	let f = run({ error: 'ERROR' }, { verify: true });
 	ok(refused(f), 'ledger only: a bare ERROR with our VERIFY answered 63Cx by the card is one');
 
+	let f2 = run({ error: 'ERROR' }, { verify: true, pin: '9876' });
+	ok(!(f2.led['89011234567890123421']?.pin), 'ledger only: a VERIFY of ANOTHER pin answered 63Cx is not a refusal of ours');
+
 	let g = run(null, { pin: '23"45' });
 	eq(entries(g), [], 'pin syntax: a configured PIN that is not 4-8 digits is never put into an AT command');
 
