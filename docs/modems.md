@@ -23,8 +23,23 @@ compiled into Qualcomm firmware but switched off by the EFS item
 boot. `wwandctl rsim MODEM enable --reset` writes it (`01`), reads it back and
 resets the modem. It reaches the item through the maker's EFS command, trying
 Quectel's `AT+QNVFR`/`AT+QNVFW` first and falling back to Foxconn/Fibocom's
-`AT^EFS` (`ctl/rsim.uc`, `efs_read`/`efs_write`/`set_switch`); a modem that
-answers neither is refused. On Foxconn the `AT^EFS` read does not reflect the
+`AT^EFS` (`ctl/rsim.uc`, `efs_read`/`efs_write`/`set_switch`). A modem that
+answers neither is written over its DIAG port with
+[qfenix](https://github.com/iamromulan/qfenix) (package `qfenix`, `efspull`/
+`efspush`, `ctl/rsim.uc` `set_switch_diag`), when it is installed and wwand
+knows the port (`status.diag_port`, or `option diag_port` on the
+`wwand_modem`). Only with `--reset`: every qfenix EFS command switches the
+modem offline first (qfenix 0.1.0-p5, diag.c `diag_offline`); it switches it
+back online at the end, but the modem stays without service until it is reset.
+The switch is an EFS *item* file, which DIAG reaches only through EFS2 GET and
+PUT, and not every firmware serves those: the Quectel RG502Q and RG650E answer
+both with `DIAG_BAD_CMD_F` (measured 2026-12-08), so on Quectel the AT command
+is the only way. Unpatched qfenix reports such a refused write as done (the
+feed's qfenix carries a fix); `enable` reads the item back and fails instead.
+The DIAG path has not yet changed a switch on hardware. Take an EFS backup
+before the first write on an unknown modem:
+`qfenix efsbackup -S <diag port> -o backup.xqcn` — and check that the item is
+in it, since the backup reads item files with the same GET. On Foxconn the `AT^EFS` read does not reflect the
 write until the reset, so `enable` reports the accepted write rather than
 confirming the new value first. The plugin never writes it on its own.
 
@@ -50,7 +65,7 @@ checked 2026-09-27.
 
 | Vendor / method | Mechanism | Source | What wwand-rsim would need |
 |---|---|---|---|
-| **Qualcomm modems of other vendors** (Sierra Wireless, Telit, Huawei … with Qualcomm chipsets) | The same QMI UIM Remote service. The plugin's client side is vendor-neutral; the firmware switch is written with the maker's EFS command — Quectel `AT+QNVFW`, Foxconn/Fibocom `AT^EFS` (both known); others still need theirs. | wwand-rsim `docs/plan.md` §1, §5 (the EFS item and its Quectel command, HW-observed); the service is a general Qualcomm feature — Android on Qualcomm phones ships a client of it, `com.qualcomm.uimremoteclient` ([APKMirror](https://www.apkmirror.com/apk/xiaomi-inc/com-qualcomm-uimremoteclient-2/), checked 2026-09-27) | The EFS-write command for each remaining vendor's firmware, and a hardware test per vendor. Foxconn/Fibocom `AT^EFS` is done (DW5932e, 2026-10-30); a Qualcomm-generic EFS write over QMI/DIAG would cover the rest. tbd |
+| **Qualcomm modems of other vendors** (Sierra Wireless, Telit, Huawei … with Qualcomm chipsets) | The same QMI UIM Remote service. The plugin's client side is vendor-neutral; the firmware switch is written with the maker's EFS command — Quectel `AT+QNVFW`, Foxconn/Fibocom `AT^EFS` (both known); others still need theirs. | wwand-rsim `docs/plan.md` §1, §5 (the EFS item and its Quectel command, HW-observed); the service is a general Qualcomm feature — Android on Qualcomm phones ships a client of it, `com.qualcomm.uimremoteclient` ([APKMirror](https://www.apkmirror.com/apk/xiaomi-inc/com-qualcomm-uimremoteclient-2/), checked 2026-09-27) | The EFS-write command for each remaining vendor's firmware, and a hardware test per vendor. Foxconn/Fibocom `AT^EFS` is done (DW5932e, 2026-10-30); the Qualcomm-generic write over DIAG (qfenix) is built, not yet HW-tested (candidate: ZTE MF286D, wwand-rsim#2). tbd |
 | **Telit** LE910Cx (and LE9x0) | SAP **client** in the module: `AT#RSEN=1,1,0,1,0` enables Remote SIM, binary SAP messages over a serial port, `#RSEN: <conn>` URC. Not supported on LE910C1-SA/SV/ST, LE910C1-EUX/SVX/SAX, LE910Cx-WWX. | [LE910Cx AT Commands Reference Guide r12, 2021-08-11, §AT#RSEN, p. 621](https://sixfab.com/wp-content/uploads/2022/02/Telit_LE910Cx_AT_Commands_Reference_Guide_r12.pdf) (checked 2026-09-27) | A SAP **server** on the router (rsim-card speaks SAP only as a client, towards phones) that serves any card source over the modem's SAP port, plus the `#RSEN` handling. Not HW-available. tbd |
 | **u-blox** TOBY-L2, MPCI-L2, SARA-U2, LISA-U2 | SAP **client** in the module: `AT+USAPMODE=1,0,<beacon>`; SAP messages in binary on a dedicated USB (or MUX) channel; not while a call or PDP context is active; "u-blox cellular modules do not act as SAP server". | [u-blox cellular modules AT commands manual UBX-13002752 R67, §37 SAP](https://cdn.lantronix.com/wp-content/uploads/pdf/u-blox-CEL_ATCommands_UBX-13002752.pdf) (checked 2026-09-27) | The same SAP server as for Telit, bound to the module's SAP channel. These are LTE Cat 4 / 3G modules, rarely in current routers. tbd |
 | **Sierra Wireless Legato** (on-module apps, e.g. WP series) | `le_rsim` Remote SIM service: SAP V11r00 messages between the modem service and an application that implements the SAP server; one remote card; switching local ↔ remote needs a platform reset; "has to be supported by the modem". | [Legato docs, Remote SIM service](https://docs.legato.io/latest/c_rsim.html) (checked 2026-09-27) | An application on the module itself (not the router) bridging `le_rsim` to rsim-card — a different architecture from a USB modem in a router. tbd |

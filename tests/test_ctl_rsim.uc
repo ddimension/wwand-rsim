@@ -3,6 +3,8 @@
 
 'use strict';
 
+import * as fs from 'fs';
+
 import { eq, ok, done } from './lib/check.uc';
 
 let ctl = require('wwand.ctl.rsim');
@@ -131,6 +133,96 @@ function fake_ctx(start)
 	ok(index(err ?? '', 'cannot read the UIM Remote switch') >= 0,
 	   'enable: a modem without the item (or not a Quectel) is refused before anything is written');
 	eq(length(filter(c4.at, (a) => index(a, 'QNVFW') >= 0)), 0, 'enable: ...and nothing was written');
+}
+
+// --- no AT command for the switch: qfenix over the DIAG port -----------------------
+// The ZTE MF286D answers +QNVFR and ^EFS with ERROR. qfenix reaches EFS over
+// DIAG, but switches the modem offline for it: only with --reset, never for a
+// read, always with -S and the daemon's diag_port.
+function diag_ctx(start, port, present)
+{
+	let c = fake_ctx(null);
+	let d = { value: start, runs: [] };
+
+	c.status = () => ({ modems: { m0: { diag_port: port } } });
+	c.qfenix_present = present ?? true;
+	c.diag_exec = (argv) => {
+		push(d.runs, join(' ', argv));
+		if (argv[1] == 'efspull') {
+			if (d.value == null)
+				return { rc: 1, out: 'EFS open failed' };
+			fs.writefile(argv[5], chr(hex(d.value)));
+			return { rc: 0, out: '' };
+		}
+		if (argv[1] == 'efspush') {
+			d.value = sprintf('%02X', ord(fs.readfile(argv[4])));
+			return { rc: 0, out: '' };
+		}
+		return { rc: 1, out: '' };
+	};
+	c.diag = d;
+
+	return c;
+}
+
+{
+	// the item does not exist yet (the read fails); written, read back, reset
+	let c = diag_ctx(null, '/dev/ttyUSB0');
+
+	ctl.run(c, [ 'enable', '--reset' ]);
+	eq(c.diag.value, '01', 'diag: the switch is written over DIAG');
+	ok(match(c.diag.runs[1], regexp(sprintf('^/usr/bin/qfenix efspush -S /dev/ttyUSB0 /tmp/\\.wwandctl-rsim-[^/ ]+/efs %s$', ctl.EFS_ENABLE))),
+	   'diag: efspush with the port, a file in a private directory and the item path');
+	ok(match(c.diag.runs[2], regexp(sprintf('^/usr/bin/qfenix efspull -S /dev/ttyUSB0 %s /tmp/\\.wwandctl-rsim-[^/ ]+/efs$', ctl.EFS_ENABLE))),
+	   'diag: and read back');
+	eq(c.resets, 1, 'diag: the modem is reset, which also brings it back online');
+	eq(filter(fs.glob('/tmp/.wwandctl-rsim-*') ?? [], (f) => index(f, 'XXXX') < 0), [], 'diag: no temporary directory is left');
+
+	// a failed write: the modem is reset anyway, qfenix had taken it offline
+	let cf = diag_ctx('00', '/dev/ttyUSB0');
+	let exec = cf.diag_exec;
+
+	cf.diag_exec = (argv) => (argv[1] == 'efspush') ? { rc: 1, out: 'EFS write failed' } : exec(argv);
+	let ferr = null;
+
+	try { ctl.run(cf, [ 'enable', '--reset' ]); } catch (e) { ferr = e.message; }
+	ok(index(ferr ?? '', 'qfenix efspush failed') >= 0, 'diag: a failed write is reported');
+	eq(cf.resets, 1, 'diag: ...and the modem is reset all the same');
+
+	// an AT command that answered OK with something unreadable: no DIAG
+	let ca = diag_ctx('00', '/dev/ttyUSB0');
+	let call = ca.call;
+
+	ca.call = (m, a) => (index(a.command, 'QNVFR') >= 0) ? { ok: true, response: [ 'garbage' ] } : call(m, a);
+	let aerr = null;
+
+	try { ctl.run(ca, [ 'enable', '--reset' ]); } catch (e) { aerr = e.message; }
+	ok(index(aerr ?? '', 'unexpected answer') >= 0, 'diag: an unreadable AT answer is reported');
+	eq(ca.diag.runs, [], 'diag: ...and not gone around over DIAG');
+
+	// without --reset nothing is run: qfenix would leave the modem offline
+	let c2 = diag_ctx('00', '/dev/ttyUSB0');
+	let err = null;
+
+	try { ctl.run(c2, [ 'enable' ]); } catch (e) { err = e.message; }
+	ok(index(err ?? '', 'run it with --reset') >= 0, 'diag: refused without --reset');
+	eq(c2.diag.runs, [], 'diag: ...and qfenix never started');
+
+	// no qfenix, no port, or a port that is not a device path: refused, nothing run
+	for (let t in [ [ diag_ctx('00', '/dev/ttyUSB0', false), 'qfenix is not installed' ],
+	                [ diag_ctx('00', null), 'knows no DIAG port' ],
+	                [ diag_ctx('00', '/dev/x; reboot'), 'not a device path' ] ]) {
+		err = null;
+		try { ctl.run(t[0], [ 'enable', '--reset' ]); } catch (e) { err = e.message; }
+		ok(index(err ?? '', t[1]) >= 0, sprintf('diag: refused when %s', t[1]));
+		eq(t[0].diag.runs, [], sprintf('diag: ...%s: nothing run', t[1]));
+	}
+
+	// already on: read, not written, still reset (the caller asked for it)
+	let c3 = diag_ctx('01', '/dev/ttyUSB0');
+
+	ctl.run(c3, [ 'enable', '--reset' ]);
+	eq(length(c3.diag.runs), 1, 'diag: already on, only read');
 }
 
 // a write the firmware answers OK and ignores: the read-back catches it

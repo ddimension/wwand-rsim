@@ -21,8 +21,11 @@ Design notes: [docs/plan.md](docs/plan.md).
 > RM520N-GL (MBIM, through the QMI passthrough); the switch write is also
 > HW-verified on the Foxconn T99W373 (Dell DW5932e, Snapdragon X62), where
 > the modem keeps UIM Remote off by default. On a Qualcomm modem from a maker
-> whose EFS command wwand-rsim does not know, UIM Remote has to be on in its
-> firmware already — untested, **tbd**; so are Telit/u-blox SAP client modes
+> whose EFS command wwand-rsim does not know, `enable --reset` falls back to
+> the modem's DIAG port through [qfenix](https://github.com/iamromulan/qfenix)
+> (package `qfenix`; not yet proven on hardware, **tbd** — Quectel firmware
+> refuses EFS item access over DIAG, so it is for other makers); without it, UIM Remote has
+> to be on in its firmware already. So are Telit/u-blox SAP client modes
 > and Osmocom SIMtrace2 card emulation: [docs/modems.md](docs/modems.md).
 > The card *source* is not
 > limited this way: a reader, a phone, or a Huawei, MeiG or other modem that

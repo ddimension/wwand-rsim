@@ -92,7 +92,7 @@ function efs_read(ctx, modem, path)
 	if (r?.ok) {
 		let v = qnvfr_value(r.response);
 
-		return (v == null) ? { error: 'unexpected answer', lines: r.response } : { value: v, dialect: 'quectel' };
+		return (v == null) ? { error: 'unexpected answer', lines: r.response, answered: true } : { value: v, dialect: 'quectel' };
 	}
 
 	let f = ctx.call('modem_at', { modem: modem, command: sprintf('AT^EFS="%s",0', path), timeout: 5000 });
@@ -108,7 +108,7 @@ function efs_read(ctx, modem, path)
 
 		// ^EFS answered but with no value we recognise — a real error, and a
 		// more accurate one than echoing the Quectel command's failure below.
-		return { error: 'unexpected answer', lines: f.response };
+		return { error: 'unexpected answer', lines: f.response, answered: true };
 	}
 
 	return { error: r?.error ?? 'no answer', lines: r?.response };
@@ -129,6 +129,141 @@ function efs_write(ctx, modem, path, hexval)
 function state_word(v)
 {
 	return (v == null) ? 'unknown' : (hex(v) ? 'on' : 'off');
+}
+
+// THE THIRD WAY TO THE SWITCH: the modem's DIAG port, through qfenix
+// (github.com/iamromulan/qfenix, BSD-3-Clause; package `qfenix` in the
+// ddimension feed). It reaches EFS on any Qualcomm modem whose DIAG port is
+// open, also where the maker has no AT command for it — the ZTE MF286D
+// answers both +QNVFR and ^EFS with ERROR (wwand-rsim#2). Two facts decide how
+// it may be used (qfenix 0.1.0-p5, 318a49c, qdl.c qdl_efspull/qdl_efspush,
+// diag.c diag_open/diag_offline):
+// - every EFS command first switches the modem offline (DIAG_CONTROL_F); it
+//   switches it online again at the end, but the modem then stays without
+//   service until it is reset (RG502Q and RG650E, 2026-12-08). So it is used
+//   only for a write that a modem reset follows — `enable --reset` — and never
+//   to read a status;
+// - without -S it waits for a DIAG port forever, so the port is always given:
+//   the daemon's status.diag_port, which the modem's `option diag_port` sets.
+// The switch is an EFS *item* file, reached only through EFS2 GET/PUT. Not
+// every firmware serves those: the Quectel RG502Q and RG650E answer both with
+// DIAG_BAD_CMD_F (2026-12-08), which is why Quectel goes through AT+QNVFW
+// above. Unpatched qfenix reports that refused PUT as written (feed patch 100
+// fixes it); the read-back below catches it either way.
+const QFENIX = '/usr/bin/qfenix';
+
+// the item's bytes go through a file: in a directory of its own made by
+// mkdtemp (0700, a fresh name), because a fixed name in the world-writable
+// /tmp could be a symlink planted there, and root's efspull would write
+// through it. fn(file) runs with the file's path; the directory goes after.
+function with_tmp(fn)
+{
+	let dir = fs.mkdtemp('/tmp/.wwandctl-rsim-XXXXXX');
+
+	if (!dir)
+		return { error: sprintf('cannot create a temporary directory (%s)', fs.error()) };
+
+	let file = dir + '/efs';
+	let res;
+
+	try {
+		res = fn(file);
+	}
+	catch (e) {
+		res = { error: sprintf('%s', e) };
+	}
+
+	fs.unlink(file);
+	fs.rmdir(dir);
+
+	return res;
+}
+
+function diag_exec(ctx, argv)
+{
+	if (ctx.diag_exec)
+		return ctx.diag_exec(argv);
+
+	let cmd = join(' ', map(argv, (a) => "'" + replace(a, /'/g, "'\\''") + "'")) + ' 2>&1';
+	let p = fs.popen(cmd, 'r');
+	let out = p ? p.read('all') : null;
+	let rc = p ? p.close() : -1;
+
+	return { rc: rc, out: out ?? '' };
+}
+
+// the item as uppercase hex, or { error }. The file is the item's raw bytes.
+function efs_diag_read(ctx, port, path)
+{
+	return with_tmp((tmp) => {
+		let r = diag_exec(ctx, [ QFENIX, 'efspull', '-S', port, path, tmp ]);
+		let data = (r.rc == 0) ? fs.readfile(tmp) : null;
+
+		if (data == null)
+			return { error: 'qfenix efspull failed', lines: split(trim(r.out), '\n') };
+
+		return { value: join('', map(split(data, ''), (c) => sprintf('%02X', ord(c)))), dialect: 'diag' };
+	});
+}
+
+function efs_diag_write(ctx, port, path, hexval)
+{
+	let bytes = '';
+
+	for (let i = 0; i < length(hexval); i += 2)
+		bytes += chr(hex(substr(hexval, i, 2)));
+
+	return with_tmp((tmp) => {
+		if (!fs.writefile(tmp, bytes))
+			return { error: sprintf('cannot write %s', tmp) };
+
+		let r = diag_exec(ctx, [ QFENIX, 'efspush', '-S', port, tmp, path ]);
+
+		return (r.rc == 0) ? { dialect: 'diag' } : { error: 'qfenix efspush failed', lines: split(trim(r.out), '\n') };
+	});
+}
+
+// the DIAG port of a modem and whether qfenix is there: { port } or { why }
+function diag_target(ctx, modem)
+{
+	let port = ctx.status()?.modems?.[modem]?.diag_port;
+
+	if (!(ctx.qfenix_present ?? fs.access(QFENIX, 'x')))
+		return { why: 'qfenix is not installed (package qfenix)' };
+	if (!port)
+		return { why: sprintf('wwand knows no DIAG port for %s (set `option diag_port` on its wwand_modem section)', modem) };
+	if (!match(port, /^\/dev\/[A-Za-z0-9_.\/-]+$/))
+		return { why: sprintf('the DIAG port %J is not a device path', port) };
+
+	return { port: port };
+}
+
+function set_switch_diag(ctx, modem, port, want)
+{
+	// the read may fail where the item does not exist yet; the read-back
+	// after the write is what decides
+	let cur = efs_diag_read(ctx, port, EFS_ENABLE);
+
+	if (cur.value == want) {
+		printf('modem %s: UIM Remote is already %s in the firmware (read over DIAG, %s)\n', modem, state_word(want), port);
+		return cur;
+	}
+
+	let w = efs_diag_write(ctx, port, EFS_ENABLE, want);
+
+	if (w.error)
+		die(sprintf('modem %s: writing the switch over DIAG (%s) failed (%s)%s', modem, port, w.error,
+			length(w.lines ?? []) ? sprintf(': %s', join(' | ', w.lines)) : ''));
+
+	let back = efs_diag_read(ctx, port, EFS_ENABLE);
+
+	if (back.value != want)
+		die(sprintf('modem %s: the switch reads %s over DIAG after writing %s — not changed', modem, back.value ?? '?', want));
+
+	printf('modem %s: UIM Remote switched %s in the firmware over DIAG (%s, qfenix; %s: %s -> %s)\n',
+		modem, state_word(want), port, EFS_ENABLE, cur.value ?? '(absent)', want);
+
+	return cur;
 }
 
 // the plugin status as [ label, text ] lines
@@ -990,9 +1125,38 @@ function set_switch(ctx, modem, on, reset)
 	let want = on ? '01' : '00';
 	let cur = efs_read(ctx, modem, EFS_ENABLE);
 
+	// DIAG only where no AT command exists for it: one that answered OK with
+	// something unreadable is a firmware to look at, not one to go around
+	if (cur.error && !cur.answered) {
+		let d = diag_target(ctx, modem);
+
+		if (!d.port)
+			die(sprintf('modem %s: cannot read the UIM Remote switch (%s)%s — this needs a Quectel modem (AT+QNVFR), a Foxconn/Fibocom modem (AT^EFS) or qfenix on the DIAG port: %s',
+				modem, cur.error, cur.lines ? sprintf(': %s', join(' | ', cur.lines)) : '', d.why));
+
+		if (!reset)
+			die(sprintf('modem %s: no AT command reaches the switch; qfenix can set it over the DIAG port %s, but it takes the modem offline until a reset — run it with --reset',
+				modem, d.port));
+
+		// qfenix has switched the modem offline by now, whatever happens
+		// next: the reset brings it back, so it runs on a failure too
+		try {
+			set_switch_diag(ctx, modem, d.port, want);
+		}
+		catch (e) {
+			ctx.call_ok('modem_reset', { modem: modem });
+			printf('modem %s: reset after the failed DIAG write — qfenix had taken it offline\n', modem);
+			die(e.message);
+		}
+
+		ctx.call_ok('modem_reset', { modem: modem });
+		printf('modem %s: reset — it comes back with the new setting\n', modem);
+		return;
+	}
+
 	if (cur.error)
-		die(sprintf('modem %s: cannot read the UIM Remote switch (%s)%s — this needs a Quectel modem (AT+QNVFR) or a Foxconn/Fibocom modem (AT^EFS)',
-			modem, cur.error, cur.lines ? sprintf(': %s', join(' | ', cur.lines)) : ''));
+		die(sprintf('modem %s: cannot read the UIM Remote switch (%s)%s', modem, cur.error,
+			cur.lines ? sprintf(': %s', join(' | ', cur.lines)) : ''));
 
 	if (cur.value == want) {
 		printf('modem %s: UIM Remote is already %s in the firmware\n', modem, state_word(want));
@@ -1217,7 +1381,7 @@ return {
 	help: [
 		'rsim [modem] [status]                 remote SIM: reader, card, state',
 		'rsim [modem] switch                   the modem firmware switch for UIM Remote',
-		'rsim [modem] enable|disable [--reset] set it (a modem reset applies it)',
+		'rsim [modem] enable|disable [--reset] set it (a modem reset applies it; without an AT command for it, qfenix over the DIAG port, --reset required)',
 		'rsim [modem] restart                  give the modem its own SIM back, then offer the remote one again',
 		'rsim [modem] pin-clear                forget the card PINs refused before, so the configured one is tried again',
 		'rsim [modem] pin-force                one entry despite the guards (ledger, retry count), at the next card power-up',
