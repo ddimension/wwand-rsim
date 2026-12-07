@@ -56,6 +56,8 @@ with tempfile.TemporaryDirectory() as root:
     for k, v in (("bInterfaceClass", "ff"), ("bInterfaceProtocol", "03")):
         open(os.path.join(root, "devices/usb1/1-1-ttyUSB8/1-1:1.02", k), "w").write(v + "\n")
     port(root, "ttyUSB9", "ftdi_sio", "104f", "0002", "00", True)     # a Smartmouse via ftdi_sio
+    # a driver whose name does not fit the 63 characters kept for it
+    port(root, "ttyUSB5", "x" * 70, "10c4", "ea61", "00", True)
     os.makedirs(os.path.join(root, "sys/class/tty/ttyS0"))           # a UART: not listed
     byid = os.path.join(root, "dev/serial/by-id")
     os.makedirs(byid)
@@ -112,6 +114,8 @@ with tempfile.TemporaryDirectory() as root:
           "a port's USB details from sysfs (%r)" % u0)
     check(u0.get("by_id") == "/dev/serial/by-id/usb-Silicon_Labs_CP2102-if00-port0", "...and its stable by-id name")
     check(tty.get("/dev/ttyUSB0", {}).get("spec") == "phoenix:/dev/ttyUSB0", "a USB-serial adapter: phoenix:")
+    check(tty.get("/dev/ttyUSB5", {}).get("driver") in (None, ""),
+          "a driver name too long for its field is left out, not cut (%r)" % tty.get("/dev/ttyUSB5", {}).get("driver"))
     check(tty.get("/dev/ttyACM0", {}).get("hint") == "at" and tty["/dev/ttyACM0"].get("usb") == "1199:9071",
           "a CDC-ACM port directly on its interface: at:, ids found")
     check("/dev/ttyS0" not in tty, "a built-in UART is not a candidate")

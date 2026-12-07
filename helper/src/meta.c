@@ -83,8 +83,14 @@ int meta_tty_read(const char *sysroot, const char *dev, struct tty_meta *m)
 		return -1;
 	if (snprintf(link, sizeof(link), "%s/driver", path) < (int)sizeof(link) &&
 	    (l = readlink(link, real, sizeof(real) - 1)) > 0) {
+		const char *drv;
+
 		real[l] = '\0';
-		snprintf(m->driver, sizeof(m->driver), "%s", base(real));
+		drv = base(real);
+		/* a name that does not fit is left out, not cut: a truncated
+		 * driver name would match the wrong entry of the reader tables */
+		if (strlen(drv) < sizeof(m->driver))
+			strcpy(m->driver, drv);
 	}
 
 	/* device -> the USB interface (ttyACM) or a port below it (ttyUSB):
