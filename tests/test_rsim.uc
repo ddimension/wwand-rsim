@@ -374,8 +374,8 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	eq(answers[0].args.info, { total: 2, offset: 0 }, 'session: in one segment');
 	eq(answers[0].args.status, 0, 'session: status success');
 	eq(map(filter(reader.lines, (l) => l.op == 'tpdu'), (l) => l.data),
-	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C023F00', 'A0A40000023F00', 'A0C0000017' ],
-	   'session: the TPDUs reach the card unchanged (the first four are the power-up EF-ICCID read)');
+	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C022F00', '00B2010400', '00A4000C023F00', 'A0A40000023F00', 'A0C0000017' ],
+	   'session: the TPDUs reach the card unchanged (the first six are the power-up identity read)');
 	eq(modem_obj('m0').reader_card?.iccid, '89011234567890123421',
 	   'session: the card\'s ICCID, read through the reader at power-up — the identity the core adopts');
 
@@ -503,6 +503,54 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 		'EF-ICCID: no file operation goes to a card whose identity is known');
 	eq(modem_obj('mknown').reader_card?.iccid, known.iccid,
 		'EF-ICCID: the known identity stays');
+
+	// the IMSI: EF-DIR names the applications, the USIM's AID opens EF-IMSI.
+	// Record 1 is the ISIM (skipped) and asks for its length the T=0 way
+	// (6C), the IMSI comes with a 61 (GET RESPONSE). 08 29 26 10 21 43 65 87
+	// 09: length 8, parity nibble 9, digits 262011234567890 (TS 31.102 4.2.2)
+	let USIM = 'A0000000871002FF49FF0589000000FF';
+	let ISIM = 'A0000000871004FFFFFFFF8906190000';
+	let imsi_card = (pin_on) => (d) => (d == '00B000000A') ? '981021436587092143129000'
+		: (d == '00B2010400') ? '6C14'
+		: (d == '00B2010414') ? '61124F10' + ISIM + '9000'
+		: (d == '00B2020400') ? '61124F10' + USIM + '9000'
+		: (d == '00B0000009') ? (pin_on ? '6982' : '6109')
+		: (d == '00C0000009') ? '0829261021436587099000'
+		: '9000';
+	let e = chans(imsi_card(false));
+
+	e.connect('mimsi');
+	eq(modem_obj('mimsi').reader_card, { iccid: '89011234567890123421', imsi: '262011234567890' },
+		'EF-IMSI: read through the USIM named in EF-DIR, published with the ICCID');
+	eq(map(filter(e.reader.lines, (l) => l.op == 'tpdu'), (l) => l.data),
+		[ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C022F00',
+		  '00B2010400', '00B2010414', '00B2020400', '00A4040C10' + USIM,
+		  '00A4000C026F07', '00B0000009', '00C0000009', '00A4000C023F00' ],
+		'EF-IMSI: EF-DIR record by record (6C followed), the ADF by AID, 6F07, GET RESPONSE, MF again');
+	eq(length(filter(e.logs, (m) => index(m, 'IMSI 26201…') >= 0)), 1,
+		'EF-IMSI: the log shows only MCC and MNC');
+
+	// a card with its PIN on refuses the IMSI until the PIN is verified
+	let f = chans(imsi_card(true));
+
+	f.connect('mpin');
+	eq(modem_obj('mpin').reader_card, { iccid: '89011234567890123421', imsi: null },
+		'EF-IMSI: a PIN-protected IMSI (6982) leaves it out; the ICCID is published');
+	eq(f.reader.lines[length(f.reader.lines) - 1]?.data, '00A4000C023F00',
+		'EF-IMSI: ...and the MF is selected again at the end');
+
+	// a label (tag 50) before the AID is still a USIM template; an IMSI whose
+	// type nibble is not 001 is not taken
+	let g = chans((d) => (d == '00B000000A') ? '981021436587092143129000'
+		: (d == '00B2010400') ? '611A50045553494D4F10' + USIM + '9000'
+		: (d == '00B0000009') ? '0822261021436587099000'
+		: '9000');
+
+	g.connect('mlabel');
+	ok(length(filter(g.reader.lines, (l) => l.data == '00A4040C10' + USIM)) == 1,
+		'EF-DIR: the AID is found behind a label object');
+	eq(modem_obj('mlabel').reader_card?.imsi, null,
+		'EF-IMSI: a first nibble that is not type 001 with its parity is not an IMSI');
 }
 
 // --- the channel-read ICCID and the modem: one basic channel, one at a time ------
@@ -541,7 +589,7 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	let cards = filter(wire, (w) => substr(w, 0, 5) == 'card:');
 	let last_read = index(wire, 'card:00B000000A') + 1;
 
-	eq(slice(cards, 0, 5), [ 'card:00A4000C023F00', 'card:00A4000C022FE2', 'card:00B000000A', 'card:00A4000C023F00', 'card:A0A40000027F20' ],
+	eq(slice(cards, 0, 7), [ 'card:00A4000C023F00', 'card:00A4000C022FE2', 'card:00B000000A', 'card:00A4000C022F00', 'card:00B2010400', 'card:00A4000C023F00', 'card:A0A40000027F20' ],
 	   'EF-ICCID read: SELECT MF, SELECT 2FE2, READ BINARY, SELECT MF again — and the modem APDU sent meanwhile only after them');
 	ok(index(wire, 'modem:5') > last_read,
 	   'EF-ICCID read: the card reaches the modem (its ATR) only once the read is done');

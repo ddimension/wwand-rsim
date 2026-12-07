@@ -117,7 +117,12 @@ successful entry the plugin asks the core to resume a modem that had
 stopped for want of a card (`deps.retry_sim`). The card's identity
 reaches the core through `deps.reader_card`; both need wwand 1.10.0_pre44
 or later (ddimension/wwand#97) — an older core gets no identity for a
-remote card, and the log says so. Hardware-proven
+remote card, and the log says so. A reader that sends no identity of
+its own (a phone relay, the Bluetooth helper) gets it read through the
+channel before the card is offered to the modem: the ICCID from EF-ICCID,
+then the IMSI from EF-IMSI in the USIM application that EF-DIR names. A
+card with its PIN on refuses the IMSI until the PIN is verified, so there
+only the ICCID is published. Hardware-proven
 2026-11-21 on the bench chain (a Pixel 10's PIN-enabled SIM over
 Bluetooth SAP to an NR7101/RG502Q-EA): one entry per card power-up
 across three offerings, HOME registration on the card's network, the

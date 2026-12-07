@@ -2434,9 +2434,8 @@ function create(deps)
 			// SELECT can fail, and a READ then answers from whatever file
 			// was current — such a read once replaced a good identity
 			// (HW-found 2026-11-22).
-			let steps = [ '00A4000C023F00', '00A4000C022FE2', '00B000000A' ];
-			let answers = [];
 			let gone = () => s.state == 'failed' || s.card_gen != gen;
+			let found = { iccid: null, imsi: null };
 			let finish = () => {
 				// only this read's hold: a later power-up runs its own
 				if (s.reading == gen)
@@ -2444,63 +2443,157 @@ function create(deps)
 				if (gone())
 					return pump_apdu(s);
 
-				let hex = answers[2] ?? '';
-
-				if (length(answers) == 3 && length(hex) >= 24) {
-					// EF-ICCID is 10 swapped-BCD bytes, 'F'-padded, with no
-					// length byte (ETSI TS 102 221 13.2): 98 44 05 21 43 65
-					// 87 09 21 F3 is 8944501234567890123
-					let raw = substr(hex, 0, 20);
-					let iccid = '';
-
-					for (let i = 0; i < length(raw); i += 2)
-						iccid += substr(raw, i + 1, 1) + substr(raw, i, 1);
-
-					iccid = replace(iccid, /F+$/, '');
-
-					if (match(iccid, /^[0-9]{18,20}$/)) {
-						publish_card(s.ref, { iccid: iccid, imsi: card.imsi ?? null });
-						s.card_iccid = iccid;
-						log('notice', sprintf('rsim %s: channel-read ICCID %s (EF-ICCID through the reader)', s.ref, iccid));
-					}
-					else
-						log('warn', sprintf('rsim %s: the EF-ICCID read answered something that is not an ICCID (%s...) — the identity is not published',
-							s.ref, substr(iccid, 0, 6)));
+				if (found.iccid != null) {
+					publish_card(s.ref, { iccid: found.iccid, imsi: found.imsi ?? card.imsi ?? null });
+					s.card_iccid = found.iccid;
+					log('notice', sprintf('rsim %s: channel-read ICCID %s%s (through the reader)', s.ref, found.iccid,
+						(found.imsi != null) ? sprintf(', IMSI %s…', substr(found.imsi, 0, 5)) : ''));
 				}
 
 				offer();
 				pump_apdu(s);
 			};
-			let step;
 
-			step = (i) => {
-				s.rpc.call({ op: 'tpdu', data: (i < length(steps)) ? steps[i] : '00A4000C023F00' }, (e, r) => {
-					if (gone())
-						return finish();
+			// one command; cb(body) on 9000, cb(null, sw) otherwise. The
+			// two T=0 procedure answers are followed once: 6Cxx (Le wrong,
+			// xx the right one: ISO/IEC 7816-3 10.3.3) repeats the command
+			// with xx, 61xx fetches the answer with GET RESPONSE.
+			let tx;
 
-					let ok = !e && substr(r?.data ?? '', -4) == '9000';
+			tx = (apdu, cb, followed) => s.rpc.call({ op: 'tpdu', data: apdu }, (e, r) => {
+				if (gone())
+					return finish();
+				if (e)
+					return cb(null, null);
 
-					// the MF re-select runs whatever the read gave
-					if (i < length(steps)) {
-						if (ok)
-							push(answers, r.data);
-						else
-							answers = [];
+				let d = uc(r?.data ?? '');
+				let sw = substr(d, -4);
+
+				// only a command that is just a header and Le (case 2,
+				// ISO/IEC 7816-4 5.1): one with data must not lose it
+				if (!followed && substr(sw, 0, 2) == '6C' && length(apdu) == 10)
+					return tx(substr(apdu, 0, 8) + substr(sw, 2, 2), cb, true);
+				if (!followed && substr(sw, 0, 2) == '61')
+					return tx('00C00000' + substr(sw, 2, 2), cb, true);
+
+				cb((sw == '9000') ? substr(d, 0, length(d) - 4) : null, sw);
+			});
+
+			let mf_again = () => tx('00A4000C023F00', () => finish());
+
+			// EF-IMSI (6F07) lives in the USIM application, so the read
+			// needs its AID first: EF-DIR (2F00, under the MF) holds one
+			// record per application, a 61 template with the AID in tag
+			// 4F (ETSI TS 102 221 13.1); the USIM's starts A0000000871002
+			// (TS 101 220 annex E). The IMSI is then read like any EF. A
+			// card with its PIN on answers that READ with 6982 (security
+			// status not satisfied) until the PIN is verified — the ICCID
+			// is published without it, as before.
+			let read_imsi;
+
+			read_imsi = (rec) => tx(sprintf('00B2%02X0400', rec), (body) => {
+				// the 61 template's objects one by one (short lengths: a
+				// template is at most a few dozen bytes), the AID is tag 4F
+				let id = null;
+
+				if (body != null && substr(body, 0, 2) == '61') {
+					let end = 4 + hex(substr(body, 2, 2)) * 2;
+
+					for (let o = 4; o + 4 <= end && o + 4 <= length(body); ) {
+						let tag = substr(body, o, 2), n = hex(substr(body, o + 2, 2)) * 2;
+
+						if (tag == '4F') {
+							id = (n >= 14 && o + 4 + n <= length(body)) ? substr(body, o + 4, n) : null;
+							break;
+						}
+						o += 4 + n;
 					}
+				}
 
-					if (i < length(steps) && ok)
-						return step(i + 1);
-					if (i < length(steps))
-						return step(length(steps));
+				if (id == null || substr(id, 0, 14) != 'A0000000871002')
+					return (length(body ?? '') > 0 && rec < 4) ? read_imsi(rec + 1) : mf_again();
 
-					finish();
+				tx(sprintf('00A4040C%02X%s', length(id) / 2, id), (b1) => {
+					if (b1 == null)
+						return mf_again();
+
+					tx('00A4000C026F07', (b2) => {
+						if (b2 == null)
+							return mf_again();
+
+						tx('00B0000009', (b3) => {
+							// TS 31.102 4.2.2: a length byte, then the
+							// digits in swapped BCD; the first nibble
+							// is the parity/type, not a digit
+							let l = (b3 != null && length(b3) >= 18) ? hex(substr(b3, 0, 2)) : 0;
+
+							if (l >= 1 && l <= 8) {
+								let raw = substr(b3, 2, l * 2), digits = '';
+
+								for (let i = 0; i < length(raw); i += 2)
+									digits += substr(raw, i + 1, 1) + substr(raw, i, 1);
+
+								// the type is 001 (IMSI) with the parity bit above
+								// it: 1 for an even, 9 for an odd number of digits
+								let pty = substr(digits, 0, 1);
+
+								digits = replace(substr(digits, 1), /F+$/, '');
+
+								if ((pty == '1' || pty == '9') && match(digits, /^[0-9]{6,15}$/) &&
+								    (length(digits) % 2 == 1) == (pty == '9'))
+									found.imsi = digits;
+							}
+
+							mf_again();
+						});
+					});
 				});
-			};
+			});
+
+			let read_iccid = () => tx('00A4000C023F00', (b0) => {
+				if (b0 == null)
+					return mf_again();
+
+				tx('00A4000C022FE2', (b1) => {
+					if (b1 == null)
+						return mf_again();
+
+					tx('00B000000A', (hexv) => {
+						if (hexv == null || length(hexv) < 20)
+							return mf_again();
+
+						// EF-ICCID is 10 swapped-BCD bytes, 'F'-padded, with no
+						// length byte (ETSI TS 102 221 13.2): 98 44 05 21 43 65
+						// 87 09 21 F3 is 8944501234567890123
+						let raw = substr(hexv, 0, 20);
+						let iccid = '';
+
+						for (let i = 0; i < length(raw); i += 2)
+							iccid += substr(raw, i + 1, 1) + substr(raw, i, 1);
+
+						iccid = replace(iccid, /F+$/, '');
+
+						if (!match(iccid, /^[0-9]{18,20}$/)) {
+							log('warn', sprintf('rsim %s: the EF-ICCID read answered something that is not an ICCID (%s...) — the identity is not published',
+								s.ref, substr(iccid, 0, 6)));
+							return mf_again();
+						}
+
+						found.iccid = iccid;
+
+						// the IMSI from the reader wins when it sent one
+						if (card.imsi != null)
+							return mf_again();
+
+						tx('00A4000C022F00', (b2) => (b2 == null) ? mf_again() : read_imsi(1));
+					});
+				});
+			});
 
 			// held apart from `busy`, which is the APDU pump's own: the
 			// read must not depend on how the pump uses it
 			s.reading = gen;
-			step(0);
+			read_iccid();
 		});
 	};
 
