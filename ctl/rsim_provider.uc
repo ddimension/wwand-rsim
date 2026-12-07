@@ -127,7 +127,11 @@ function proxy_session(call, o)
 			// switches to it step by step (each step a card change, read
 			// again) and says when it is ready; the lend opens only then
 			if (t.switch_to) {
-				let until = (o.now ?? time)() + (o.switch_wait ?? 150);
+				// bound first, then called: a called `(a ?? b)()` misplaces
+				// the ucode stack when `a` is set (wwand docs/gotchas.md)
+				let clock_s = o.now ?? time;
+				let pause = o.sleep ?? ((n) => system(sprintf('sleep %d', n)));
+				let until = clock_s() + (o.switch_wait ?? 150);
 
 				for (;;) {
 					let p = plugin('lend_prepare', { iccid: t.switch_to });
@@ -139,12 +143,12 @@ function proxy_session(call, o)
 							(p.error == 'invalid_op') ? 'wwand-rsim here is too old to switch to a card' : (p.detail ?? p.error ?? '?'));
 					if (p.ready)
 						break;
-					if ((o.now ?? time)() >= until)
+					if (clock_s() >= until)
 						return sprintf('%s did not switch to card %s within %d s (%s)', modem, t.switch_to,
 							o.switch_wait ?? 150, p.step ?? '?');
 
 					// seconds: ucode's own sleep() takes milliseconds
-					(o.sleep ?? ((n) => system(sprintf('sleep %d', n))))(3);
+					pause(3);
 				}
 			}
 
