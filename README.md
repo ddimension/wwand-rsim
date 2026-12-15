@@ -17,10 +17,11 @@ Design notes: [docs/plan.md](docs/plan.md).
 > client side is vendor-neutral QMI; only switching the service ON is
 > vendor-specific — an EFS item that wwand-rsim writes through the maker's
 > own AT command (`wwandctl rsim MODEM enable --reset`): Quectel `AT+QNVFW`,
-> Foxconn/Fibocom `AT^EFS`. HW-verified clients: Quectel RG650E-EU (QMI) and
-> RM520N-GL (MBIM, through the QMI passthrough); the switch write is also
-> HW-verified on the Foxconn T99W373 (Dell DW5932e, Snapdragon X62), where
-> the modem keeps UIM Remote off by default. On a Qualcomm modem from a maker
+> Foxconn/Fibocom `AT^EFS`. HW-verified clients: Quectel RG650E-EU (QMI),
+> RM520N-GL (MBIM, through the QMI passthrough) and EG12-EA (QMI, reported
+> in wwand-rsim#2); the Foxconn T99W373 (Dell DW5932e, Snapdragon X62)
+> accepts the switch write but never registers UIM Remote, on two firmwares
+> (DF.006, GC.002), so it is not a client. On a Qualcomm modem from a maker
 > whose EFS command wwand-rsim does not know, `enable --reset` falls back to
 > the modem's DIAG port through [qfenix](https://github.com/iamromulan/qfenix)
 > (package `qfenix`; not yet proven on hardware, **tbd** — Quectel firmware

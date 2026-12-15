@@ -8,7 +8,8 @@ wwand-rsim has two sides, and they differ a lot in what hardware they take:
   vendor-neutral; switching the service on is not — wwand-rsim writes that
   EFS item through the maker's own AT command, and knows two: Quectel
   `AT+QNVFW` and Foxconn/Fibocom `AT^EFS`. **HW-verified clients are
-  Quectel**, plus the switch write on a Foxconn T99W373 (Dell DW5932e); a
+  Quectel**; a Foxconn T99W373 (Dell DW5932e) takes the switch write but
+  never registers the service (two firmwares, see the table); a
   Qualcomm modem from a maker whose EFS command it does not know needs UIM
   Remote already on in its firmware (untested, tbd).
 - **The card source** — where the card is: a reader, a phone, another modem.
@@ -43,13 +44,24 @@ in it, since the backup reads item files with the same GET. On Foxconn the `AT^E
 write until the reset, so `enable` reports the accepted write rather than
 confirming the new value first. The plugin never writes it on its own.
 
-| Modem | Control | Status | Evidence |
-|---|---|---|---|
-| Quectel RG650E-EU | QMI | **supported** — registers and carries data on a remote card | HW-tested on a MikroTik Chateau 5G, 2026-09-26/27 (README, *What works*) |
-| Quectel RM520N-GL | MBIM, through wwand's QMI-over-MBIM passthrough | **supported** — registered and connected on the Chateau's Huawei E392 card over SSH (APDU; no data with that SIM's plan); with a Smartmouse USB test card: card only (identity read, 431 commands, no service there) | HW-tested on a GL-X3000, 2026-09-26/27 (README, *What works*) |
-| Quectel RG502Q | QMI | **client works on physical slot 1 only**: it uses UIM Remote slot 1 only while it runs on physical slot 1. On slot 2 (its own card, `sim_slot '2'`) it sends one SELECT MF, gets a correct `61xx`/`9000`, sends nothing more and powers the card down 7 s later, for ever. With `sim_slot '1'` it read an RG650E eUICC lent over SSH completely (110+ APDUs, IMSI 26202). The plugin now switches the modem to the remote card's slot itself for the session and back afterwards (`sim_slot` hook) — that path is host-tested, **not yet HW-verified** | HW on a Zyxel NR7101 (RG502QEAACR13A04M4G_ZYXEL), 2026-11-21 |
-| Foxconn T99W373 (Dell DW5932e, Snapdragon X62) | MBIM, QMI-over-MBIM passthrough | switch **written** with `AT^EFS` (off by default; the vendor keeps UIM Remote unregistered), **not yet tested as a client end-to-end** | HW-observed on an HP EliteBook 850 G7, FW FDE.F0.3.0.1.1.DF.006, 2026-10-30 |
-| other Quectel (Qualcomm-based) | QMI, or MBIM with the passthrough | **untested** — expected to work if the firmware carries the EFS item | — |
+| Modem | Firmware | Control | Status | Evidence |
+|---|---|---|---|---|
+| Quectel RG650E-EU | not recorded at the test; the box ran RG650EEU00AAR01A04G8G by 2026-10-30 (test-devices list) | QMI | **supported** — registers and carries data on a remote card | HW-tested on a MikroTik Chateau 5G, 2026-09-26/27 (README, *What works*) |
+| Quectel RM520N-GL | RM520NGLAAR03A03M4G (the box's modem in the test-devices list; not recorded at the test itself) | MBIM, through wwand's QMI-over-MBIM passthrough | **supported** — registered and connected on the Chateau's Huawei E392 card over SSH (APDU; no data with that SIM's plan); with a Smartmouse USB test card: card only (identity read, 431 commands, no service there) | HW-tested on a GL-X3000, 2026-09-26/27 (README, *What works*) |
+| Quectel RG502Q | RG502QEAACR13A04M4G_ZYXEL | QMI | **client works on physical slot 1 only**: it uses UIM Remote slot 1 only while it runs on physical slot 1. On slot 2 (its own card, `sim_slot '2'`) it sends one SELECT MF, gets a correct `61xx`/`9000`, sends nothing more and powers the card down 7 s later, for ever. With `sim_slot '1'` it read an RG650E eUICC lent over SSH completely (110+ APDUs, IMSI 26202). The plugin now switches the modem to the remote card's slot itself for the session and back afterwards (`sim_slot` hook) — that path is host-tested, **not yet HW-verified** | HW on a Zyxel NR7101 (RG502QEAACR13A04M4G_ZYXEL), 2026-11-21 |
+| Quectel EG12-EA | not yet reported (asked in wwand-rsim#2) | QMI (`qmi_wwan`, raw IP, no QMAP) | **supported** — `enable --reset` switched UIM Remote on with the Quectel AT route on the first try; registered (roaming LTE) and carried data on an RG502Q's card lent over SSH through a relay host (SIM Access); reconnects by itself after a cold boot (~5 min) and after the reader's SSH path drops (~85 s after it returns) | HW-tested by Amperstrand on a Zyxel LTE5388-M804 (OpenWrt 25.12.6, wwand 1.10.0_pre61, wwand-rsim 0.1.1_p26), reported in wwand-rsim#2, 2026-12-13 |
+| Foxconn T99W373 (Dell DW5932e, Snapdragon X62) | FDE.F0.3.0.1.1.DF.006; FDE.F0.3.0.1.1.GC.002 | MBIM, QMI-over-MBIM passthrough | **not a client** on either firmware: the switch write with `AT^EFS` is accepted (off by default), but after the reset the firmware still does not register UIM Remote — service 0x32 is not listed, and on GC.002 the `AT^EFS` read still answers "not exist" | DF.006: HW-observed on an HP EliteBook 850 G7, 2026-10-30; GC.002: HW on a J3455 (PCIe/MHI), a lend from an RM500Q on the same box timed out with "the modem does not offer UIM Remote", 2026-12-13 |
+| Quectel EG06-E | EG06ELAR04A04M4G | MBIM, QMI-over-MBIM passthrough | **service registered, client untested** — switch written with `AT+QNVFW` (`00` → `01`), UIM Remote listed after the reset | HW-read, 2026-10-24 |
+| Quectel EG25-G | EG25GGBR07A08M2G | QMI | **service registered, client untested** (`remote_sim.supported`; switch not read) | HW-read, 2026-10-30 |
+| Quectel RM500Q-GL | RM500QGLABR13A03M4G | QMI (PCIe/MHI) | **untested** — switch off, UIM Remote not offered; not switched on, because `enable --reset` needs a modem reset and on the J3455 this modem does not come back from one until a power-off | `wwandctl rsim probe` on a J3455, 2026-12-15 |
+| Quectel BG96 | BG96MAR02A07M1G | QMI | **untested** — the switch item is not set (firmware default off); whether this firmware has UIM Remote at all is open | HW-read on a Zyxel LTE3301, 2026-10-24 |
+| Foxconn T99W175 (Snapdragon X55) | T99W175.F0.0.0.3.0.GC.003 | MBIM, QMI-over-MBIM passthrough | **untested** — the `AT^EFS` read of the switch returns an empty answer | HW-read on an HP EliteBook 850 G7, December 2026 |
+| Fibocom FM350-GL (Dell DW5931e, MediaTek T700) | 81600.0000.00.29.23.06_GC | MBIM, no QMI passthrough | **not a client** — MediaTek, no QMI, so no UIM Remote; can lend its card over `AT+CSIM` (untested) | HP EliteBook 2026-10-30, J3455 2026-12-13 |
+| Huawei E392 | 11.433.59.00.192 | QMI (UIM has `SEND_APDU` only) | **not a client** — UIM Remote not listed; lends its card (the RM520N-GL row above) | HW-read on two boxes, 2026-10-24 |
+| Huawei ME906s | 11.617.00.00.11 | MBIM, no QMI passthrough | **not a client** (MBIM without the passthrough) | — |
+| BroadMobi BM806U-E1 | M1.0.0_E1.0.1_A1.2.2 | QMI | **untested** — UIM Remote not listed, read without a SIM in the modem | HW-read, 2026-10-24 |
+| MeiG SLM770A-R | SLM770A-R_B.0.3_EQ101 | NCM/ECM | **not a client** (no QMI) | — |
+| other Quectel (Qualcomm-based) | — | QMI, or MBIM with the passthrough | **untested** — expected to work if the firmware carries the EFS item | — |
 
 Not a client, by design of the current implementation: NCM modems (no QMI at
 all, e.g. the MeiG SLM770A) and MBIM modems without the QMI passthrough.
