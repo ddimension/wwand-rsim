@@ -815,6 +815,20 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 	let c = null, dead = false, ready = false, busy = false, atr = null;
 	let queue = [];
 	let poll = null;
+	// APDU mode: the logical channels the borrower opened on the donor's card
+	// and has not closed (number -> true), and an open answered 61xx whose
+	// channel number the GET RESPONSE that follows carries. See close_channels.
+	let channels = {};
+	let open_pending = false;
+	// declared here, assigned after serve: serve's reset path names it, and a
+	// closure only sees a `let` declared before it
+	let close_channels;
+	// The hand-back waits for the request in flight: its answer may still
+	// record a channel (an open on its way), and the closes must not share
+	// the client with it — next() runs this instead of the queue once idle.
+	// APDU mode only: over SIM Access the donor gets its card back at once.
+	let on_idle = null;
+	let when_idle = (then) => { if (busy && !sap) on_idle = then; else then(); };
 
 	let reply = (r, err, msg) => r.cb(err, msg);
 
@@ -901,7 +915,15 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 			return;
 
 		dead = true;
-		release(false);
+		// APDU mode: the borrower's channels first, after the request in
+		// flight (a restarted donor has no client left, which close_channels
+		// skips); over SIM Access the card goes back at once
+		if (sap)
+			release(false);
+		else {
+			releasing = true;
+			when_idle(() => close_channels(() => { releasing = false; release(false); }));
+		}
 		on_exit(why, hold);
 		fail_all(why);
 	};
@@ -1036,6 +1058,45 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 		at.send(csim_cmd(hex), answer, { timeout: 10000 });
 	};
 
+	// MANAGE CHANNEL (INS 70, ETSI TS 102 221 §11.1.17): P1 00 opens, P1 80
+	// closes the channel in P2. An open with P2 00 lets the card pick the
+	// number and returns it as the one data byte, or — on T=0 without Le —
+	// answers 61 01 and hands it to the GET RESPONSE (INS C0) that follows.
+	let track_channel = (apdu, resp) => {
+		let n = length(resp ?? []);
+		let sw1 = (n >= 2) ? resp[n - 2] : null, sw2 = (n >= 2) ? resp[n - 1] : null;
+		let ok = (sw1 == 0x90 && sw2 == 0x00);
+		let ins = apdu[1], p1 = apdu[2], p2 = apdu[3];
+
+		if (open_pending && ins == 0xC0) {
+			open_pending = false;
+			if (ok && n == 3 && resp[0] > 0)
+				channels[sprintf('%d', resp[0])] = true;
+			return;
+		}
+
+		open_pending = false;
+
+		if (ins != 0x70)
+			return;
+
+		if (p1 == 0x80) {
+			if (ok)
+				delete channels[sprintf('%d', p2)];
+			return;
+		}
+
+		if (p1 != 0x00)
+			return;
+
+		if (p2 > 0 && (ok || sw1 == 0x61))
+			channels[sprintf('%d', p2)] = true;
+		else if (ok && n == 3 && resp[0] > 0)
+			channels[sprintf('%d', resp[0])] = true;
+		else if (sw1 == 0x61)
+			open_pending = true;
+	};
+
 	let serve = (r, done) => {
 		let op = r.req.op;
 
@@ -1051,8 +1112,10 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 				done(null, { ok: true, atr: a });
 			});
 
+			// a real reset closes every logical channel; the borrower counts
+			// on that and opens new ones, so the ones it left go now
 			if (!sap)
-				return after(null);
+				return close_channels(() => after(null));
 
 			if (!c)
 				return done({ error: 'closed' }, null);
@@ -1064,7 +1127,7 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 
 		if (op == 'power_down') {
 			if (!sap)
-				return done(null, { ok: true });
+				return close_channels(() => done(null, { ok: true }));
 
 			if (!c)
 				return done({ error: 'closed' }, null);
@@ -1077,6 +1140,20 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 
 			if (apdu == null || length(apdu) < 4)
 				return done({ error: 'bad_request' }, null);
+
+			if (!sap) {
+				let inner = done;
+
+				done = (e, m) => {
+					// an error answers nothing: a GET RESPONSE that failed
+					// leaves no open waiting for the next one
+					if (e)
+						open_pending = false;
+					else
+						track_channel(apdu, bytes(m?.data ?? ''));
+					inner(e, m);
+				};
+			}
 
 			if (sap && !c)
 				return done({ error: 'closed' }, null);
@@ -1129,6 +1206,41 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 		done({ error: 'bad_request' }, null);
 	};
 
+	// In APDU mode the card stays with the donor, and nothing on the way
+	// closes what the borrower opened: no card reset exists there, and the
+	// borrower's own closes die with the lend. The channels stayed open on
+	// the donor's card — the donor's IMS then found every channel taken
+	// (MANAGE CHANNEL 6A81 in its AKA, no calls; HW-observed on the
+	// Chateau's E392 after APDU lends, 2026-12-09). They are closed on a
+	// reset or power-down the borrower asks for and when the lend ends,
+	// each on the basic channel, best effort, one after the other.
+	close_channels = (then) => {
+		let open = sort(map(keys(channels), (k) => +k));
+
+		channels = {};
+		open_pending = false;
+
+		if (sap || !length(open) || c?.destroyed)
+			return then();
+
+		log('notice', sprintf('rsim: %s — closing the logical channel%s %s the borrower left open',
+			donor, (length(open) > 1) ? 's' : '', join(', ', open)));
+
+		let step;
+		step = (i) => {
+			if (i >= length(open))
+				return then();
+
+			serve({ req: { op: 'tpdu', data: sprintf('007080%02X', open[i]) } }, (e, m) => {
+				if (e || !match(m?.data ?? '', /9000$/i))
+					log('warn', sprintf('rsim: %s — closing channel %d: %s', donor, open[i],
+						e ? sprintf('%J', e) : (m?.data ?? '?')));
+				step(i + 1);
+			});
+		};
+		step(0);
+	};
+
 	let next;
 	next = () => {
 		if (dead || !ready || busy || !length(queue))
@@ -1145,6 +1257,14 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 
 			busy = false;
 			reply(r, err, msg);
+
+			if (on_idle) {
+				let f = on_idle;
+
+				on_idle = null;
+				return f();
+			}
+
 			next();
 		});
 	};
@@ -1358,10 +1478,17 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 
 		return {
 			call: (req, cb) => { if (dead) return cb({ error: 'helper_exit' }, null); push(queue, { req: req, cb: cb }); next(); },
-			close: () => { if (!dead) { dead = true; fail_all('closed'); sponsor_back(); } },
+			close: () => {
+				if (dead)
+					return;
+				dead = true;
+				fail_all('closed');
+				releasing = true;
+				when_idle(() => close_channels(() => { releasing = false; sponsor_back(); }));
+			},
 			check: check,
-			busy: () => false,
-		mode: () => 'apdu',
+			busy: () => releasing,
+			mode: () => 'apdu',
 		};
 	}
 
@@ -1455,7 +1582,9 @@ function donor_card(deps, donor, dcfg, on_event, on_exit, log)
 			dead = true;
 			fail_all('closed');
 
-			release(ready);
+			// the channels go while the client still stands
+			releasing = true;
+			when_idle(() => close_channels(() => { releasing = false; release(ready); }));
 		},
 		// per tick: null while the link stands, else why it ended
 		check: check,

@@ -188,6 +188,13 @@ the session logic.
   modem_at, so AT over MBIM too); the ATR from UIM GET_ATR, or the minimal
   T=0 ATR `3B00` over plain AT; power and reset are answered with that ATR.
   HW-verified on the RG650E over QMI and AT (SELECT MF -> 6134).
+  Since the card never leaves the donor, the logical channels the borrower
+  opens (MANAGE CHANNEL) stay open on it unless someone closes them: the
+  lend tracks them and closes the ones still open, on the basic channel, at
+  a reset or power-down the borrower asks for and when the lend ends.
+  Left open, they had taken every channel of the donor's card, and the
+  donor's own IMS could not run its AKA (MANAGE CHANNEL 6A81; the Chateau's
+  E392, 2026-12-09).
 - **Both modes park the donor's radio** (`modem_radio`) while it lends and
   hand it back afterwards. Over SIM Access the card is gone from the donor
   anyway; parked, the lost registration is intended instead of a fault the

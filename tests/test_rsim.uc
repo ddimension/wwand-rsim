@@ -986,6 +986,82 @@ function sap_donor(log)
 	   'apdu donor: and its answer back to the target');
 }
 
+// APDU mode leaves the card with the donor: the logical channels the borrower
+// opens are closed again on a card reset and when the lend ends, or the
+// donor's own IMS finds every channel taken (MANAGE CHANNEL 6A81)
+{
+	let t = { now: 1000 };
+	let target = fake_client();
+	let answers = {
+		'0070000001': '019000',   // the card picks channel 1
+		'0070000300': '9000',     // channel 3 asked for by number
+		'0070000000': '6101',     // T=0: the number comes with GET RESPONSE
+		'00C0000001': '029000',   // ...channel 2
+		'0070800300': '9000',     // the borrower closes 3 itself
+	};
+	let donor = fake_client({ answer: (name, a) =>
+		(name == 'GET_ATR') ? { atr: rsim.bytes(ATR) }
+		: (name == 'SEND_APDU') ? { response: rsim.bytes(answers[rsim.hexs(a?.apdu)] ?? '9000') } : {} });
+	let p = rsim.create({
+		log: (l, m) => null, sim_changed: () => null,
+		modem_of: (ref) => ({ modem: modem_obj(ref) }),
+		qmi_client: (ref, schema, cb) => cb(null, (ref == 'm1') ? donor : target),
+		qmi_release: (ref, c) => { c.released = true; },
+		modem_radio: (ref, on, cb) => cb?.(null),
+		now: () => t.now,
+	});
+	let ext = { rsim_reader: 'modem:m1', rsim_donor_mode: 'apdu' };
+	let id = 10;
+	let send = (hex) => { target.fire('APDU_IND', { slot: 1, apdu_id: ++id, command: rsim.bytes(hex) }); run_for(50); };
+	let closes = () => map(filter(donor.sent, (x) => x.name == 'SEND_APDU' && substr(rsim.hexs(x.args?.apdu), 0, 6) == '007080'),
+		(x) => rsim.hexs(x.args?.apdu));
+
+	p.tick('m0', ext);
+	run_for(50);
+	target.fire('CONNECT_IND', { slot: 1 });
+	run_for(50);
+
+	send('0070000001');
+	send('0070000300');
+	send('0070000000');
+	send('00C0000001');
+	send('0070800300');
+	eq(closes(), [ '0070800300' ], 'apdu channels: nothing closed while the lend stands, only the borrower\'s own close');
+
+	target.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(50);
+	eq(closes(), [ '0070800300', '00708001', '00708002' ],
+	   'apdu channels: a card reset closes the ones the borrower left open (1 by data byte, 2 by GET RESPONSE), not the one it closed');
+
+	send('0070000001');
+	p.tick('m0', {});
+	run_for(50);
+	eq(closes(), [ '0070800300', '00708001', '00708002', '00708001' ],
+	   'apdu channels: the end of the lend closes what is still open');
+	ok(donor.released, 'apdu channels: ...before the donor\'s client is given back');
+
+	// the lend ends while an open is still on its way: its answer is waited
+	// for, and the channel it opened is closed with the rest
+	let p2 = rsim.create({
+		log: (l, m) => null, sim_changed: () => null,
+		modem_of: (ref) => ({ modem: modem_obj(ref) }),
+		qmi_client: (ref, schema, cb) => cb(null, (ref == 'm1') ? donor : target),
+		qmi_release: (ref, c) => { c.released = true; },
+		modem_radio: (ref, on, cb) => cb?.(null),
+		now: () => t.now,
+	});
+	donor.sent = [];
+	donor.released = false;
+	p2.tick('m0', ext);
+	run_for(50);
+	target.fire('CONNECT_IND', { slot: 1 });
+	run_for(50);
+	target.fire('APDU_IND', { slot: 1, apdu_id: 99, command: rsim.bytes('0070000001') });
+	p2.tick('m0', {});
+	run_for(50);
+	eq(closes(), [ '00708001' ], 'apdu channels: an open in flight at the end is waited for and closed');
+}
+
 // the AT channel: AT+CSIM (TS 27.007 §8.17), length in hex characters
 {
 	eq(rsim.csim_cmd('A0A40000023F00'), 'AT+CSIM=14,"A0A40000023F00"', 'csim: the length counts hex characters');
