@@ -6,8 +6,8 @@ name: debian
 # On main, a version that has no release yet becomes one: tag
 # debian/<version> (DEP-14), asset <source>__<dist>.tar with everything the
 # build produced. ddimension/debian_repository picks it up from there
-# (schedule, or at once via repository_dispatch "release-import" when DEBIAN_REPOSITORY_TOKEN
-# is set) and publishes it in the signed APT repository.
+# at once via repository_dispatch "release-import" (secret DEBIAN_REPOSITORY_TOKEN;
+# debian_repository has no schedule) and publishes it in the signed APT repository.
 on:
   push:
     branches: [main]
@@ -101,7 +101,7 @@ jobs:
           GH_TOKEN: ${{ secrets.DEBIAN_REPOSITORY_TOKEN }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "DEBIAN_REPOSITORY_TOKEN not set: debian_repository picks the release up on its schedule"; exit 0
+            echo "::error::DEBIAN_REPOSITORY_TOKEN not set: debian_repository has no schedule, run its import workflow by hand"; exit 1
           fi
           gh api repos/ddimension/debian_repository/dispatches -f event_type=release-import \
             -f "client_payload[repo]=$GITHUB_REPOSITORY"
