@@ -1,0 +1,13 @@
+#!/usr/bin/make -f
+# The helper lives in helper/ of the wwand-rsim tree; the rest of the tree
+# (the wwand plugin, written in ucode) is OpenWrt-only and not built here.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+%:
+	dh $@ --buildsystem=cmake --sourcedirectory=helper
+
+# -Werror is for development; a distribution compiler newer than the code
+# must not fail the build on a new warning (helper/CMakeLists.txt RSIM_WERROR)
+override_dh_auto_configure:
+	dh_auto_configure -- -DRSIM_WERROR=OFF -DWITH_PCSC=ON -DWITH_LIBUSB=ON \
+		-DWITH_BLUETOOTH=ON -DWITH_RSPRO=ON

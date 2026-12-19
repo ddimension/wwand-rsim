@@ -1,0 +1,7 @@
+rsim-card (0.1.1+p28-0~av1) trixie; urgency=medium
+
+  * First Debian package: rsim-card, the card-reader helper of wwand-rsim,
+    as a card source for hosts without a modem (pcsc:, phoenix:, wbsm:, at:,
+    bt:, rspro:), from the helper of wwand-rsim c7f7f37 (v0.1.1-28).
+
+ -- André Valentin <avalentin@marcant.net>  Sat, 19 Dec 2026 08:17:46 +0100

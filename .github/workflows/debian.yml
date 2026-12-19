@@ -1,0 +1,107 @@
+name: debian
+
+# Builds the rsim-card Debian package in debian:<dist> (the distribution in
+# debian/changelog) — only when the helper or the packaging changed; the
+# ucode plugin is OpenWrt's business (feed ddimension/openwrt-repo).
+# On main, a version that has no release yet becomes one: tag
+# debian/<version> (DEP-14), asset <source>__<dist>.tar with everything the
+# build produced. ddimension/debian_repository picks it up from there
+# (schedule, or at once via repository_dispatch "release-import" when DEBIAN_REPOSITORY_TOKEN
+# is set) and publishes it in the signed APT repository.
+on:
+  push:
+    branches: [main]
+    paths: [ 'helper/**', 'debian/**', '.github/ci/**', '.github/workflows/debian.yml' ]
+  pull_request:
+    paths: [ 'helper/**', 'debian/**', '.github/ci/**', '.github/workflows/debian.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debian-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      version: ${{ steps.meta.outputs.version }}
+      dist: ${{ steps.meta.outputs.dist }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        run: |
+          name=$(sed -n '1s/^\([^ ]*\) .*/\1/p' debian/changelog)
+          version=$(sed -n '1s/^[^ ]* (\([^)]*\)).*/\1/p' debian/changelog)
+          dist=$(sed -n '1s/^[^ ]* ([^)]*) \([a-z-]*\);.*/\1/p' debian/changelog)
+          # DEP-14 tag: ':' -> '%', '~' -> '_'
+          tag="debian/$(echo "$version" | tr ':~' '%_')"
+          { echo "name=$name"; echo "version=$version"; echo "dist=$dist"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
+          echo "$name $version for $dist, tag $tag"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build environment
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          build-args: DIST=${{ steps.meta.outputs.dist }}
+          tags: build:${{ steps.meta.outputs.dist }}
+          load: true
+          cache-from: type=gha,scope=${{ steps.meta.outputs.dist }}
+          cache-to: type=gha,mode=max,scope=${{ steps.meta.outputs.dist }}
+      - name: Build package
+        env:
+          OUT: out/${{ steps.meta.outputs.name }}__${{ steps.meta.outputs.dist }}
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo \
+            "build:${{ steps.meta.outputs.dist }}" .github/ci/build-package.sh . "$OUT"
+          tar -C out -cf "out/${OUT#out/}.tar" "${OUT#out/}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.name }}__${{ steps.meta.outputs.dist }}
+          path: out/${{ steps.meta.outputs.name }}__${{ steps.meta.outputs.dist }}.tar
+          retention-days: 14
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.name }}__${{ needs.build.outputs.dist }}
+          path: dl
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DIST: ${{ needs.build.outputs.dist }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG exists, version unchanged: nothing to release"; exit 0
+          fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$VERSION ($DIST)" \
+            --notes "Debian package $VERSION for $DIST, built from $GITHUB_SHA. Published by ddimension/debian_repository." \
+            dl/*.tar
+          echo "released=1" >> "$GITHUB_ENV"
+      - name: Tell debian_repository
+        if: env.released == '1'
+        env:
+          GH_TOKEN: ${{ secrets.DEBIAN_REPOSITORY_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "DEBIAN_REPOSITORY_TOKEN not set: debian_repository picks the release up on its schedule"; exit 0
+          fi
+          gh api repos/ddimension/debian_repository/dispatches -f event_type=release-import \
+            -f "client_payload[repo]=$GITHUB_REPOSITORY"

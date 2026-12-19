@@ -606,6 +606,34 @@ router's key (`wwandctl rsim ssh-key`) in the SIM host's
 `wwand-rsim` package on the modem's router pulls `rsim-card` in as well, for
 readers plugged into that router itself.
 
+## On Debian: the `rsim-card` package
+
+For a Debian host that uses cards directly — an IMS UE without a modem, for
+instance — `rsim-card` is packaged for trixie from `debian/` in this tree
+and published in the signed APT repository
+[ddimension.github.io/debian_repository](https://ddimension.github.io/debian_repository/)
+(its README has the sources entry):
+
+```sh
+apt install rsim-card                 # pcscd is recommended for pcsc: readers
+rsim-card pcsc:                       # {"op":"power_up"} on stdin
+```
+
+It carries every reader backend (pcsc:, phoenix:, wbsm:, at:, bt:, rspro:).
+The version is `<upstream>-0~avN` (`0.1.1+p28-0~av1`: 28 commits after
+v0.1.1, the feed's `_p28`). CI (`.github/workflows/debian.yml`) builds it when
+`helper/` or the packaging changes; on main a version without a release
+becomes GitHub release `debian/<version>` with the asset
+`rsim-card__trixie.tar`, which debian_repository imports. GitHub releases of
+this repository are these Debian packages only: the importer takes the
+latest one. Build locally the same way:
+
+    docker build -f .github/ci/Dockerfile --build-arg DIST=trixie -t rsim-build:trixie .
+    docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo \
+      rsim-build:trixie .github/ci/build-package.sh . out/rsim-card__trixie
+
+(it packages what is committed: the orig tarball is `git archive HEAD`).
+
 ## Building the helper
 
 `rsim-card` is the only part a **SIM host** needs: with

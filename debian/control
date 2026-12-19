@@ -1,0 +1,30 @@
+Source: rsim-card
+Section: comm
+Priority: optional
+Maintainer: André Valentin <avalentin@marcant.net>
+Build-Depends: debhelper-compat (= 14),
+               cmake,
+               pkgconf,
+               libpcsclite-dev,
+               libusb-1.0-0-dev,
+               python3
+Standards-Version: 4.7.2
+Homepage: https://github.com/ddimension/wwand-rsim
+Vcs-Git: https://github.com/ddimension/wwand-rsim.git
+Vcs-Browser: https://github.com/ddimension/wwand-rsim
+Rules-Requires-Root: no
+
+Package: rsim-card
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: pcscd
+Description: SIM card reader helper with a JSON line protocol
+ rsim-card drives a SIM card in a reader and speaks a small JSON line
+ protocol on stdin/stdout (power up, APDU, power down): the card source of
+ wwand-rsim, usable by any program that runs it as a child process, such as
+ an IMS UE on a host without a modem.
+ .
+ Readers: PC/SC (pcsc:), Phoenix/Smartmouse serial readers (phoenix:), the
+ WB Electronics Smartmouse USB (wbsm:, over libusb), a modem's AT channel
+ (at:), a phone's SIM over the Bluetooth SIM Access Profile (bt:) and an
+ osmo-remsim SIM bank (rspro:).
