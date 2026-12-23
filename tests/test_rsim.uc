@@ -429,6 +429,105 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	eq(reader.closed, 1, 'leave: the helper is closed');
 }
 
+// a modem that loops on the card-reset (EG06-E, 2026-12-23): it asks for a
+// power-up again and again and never sends an APDU — the card is offered anew,
+// service reset, connection available, card inserted WITH its ATR, once
+{
+	let t = { now: 1000 };
+	let reader = fake_reader(card_model());
+	let client = fake_client();
+	let p = mk(reader, (ref, schema, cb) => cb(null, client), t);
+	let resets = () => length(filter(client.sent, (x) => x.name == 'RESET'));
+
+	p.tick('m0', EXT);
+	run_for(20);
+	client.fire('CONNECT_IND', { slot: 1 });
+	run_for(20);
+	client.fire('CARD_POWER_UP_IND', { slot: 1 });
+	run_for(20);
+	client.fire('CARD_POWER_DOWN_IND', { slot: 1, mode: 1 });
+	client.fire('CARD_POWER_UP_IND', { slot: 1 });
+	run_for(20);
+	eq(resets(), 0, 'loop: two power-ups without a command are still the normal way');
+	eq(client.events(), [ 1, 5, 5, 5 ], 'loop: each answered with card-reset and the ATR');
+
+	let before = length(client.sent);
+
+	client.fire('CARD_POWER_UP_IND', { slot: 1 });
+	run_for(20);
+
+	let tail = slice(client.sent, before);
+
+	eq(map(tail, (x) => (x.name == 'EVENT') ? x.args.info.event : x.name), [ 'RESET', 1, 2 ],
+	   'loop: the third one — service reset, connection available, card inserted');
+	eq(rsim.hexs(tail[2]?.args?.atr), ATR, 'loop: inserted WITH the ATR, which that event requires');
+
+	client.fire('APDU_IND', { slot: 1, apdu_id: 1, command: rsim.bytes('A0A40000023F00') });
+	run_for(20);
+	eq(length(filter(client.sent, (x) => x.name == 'APDU')), 1, 'loop: the modem then uses the card');
+
+	client.fire('CARD_POWER_UP_IND', { slot: 1 });
+	client.fire('CARD_POWER_UP_IND', { slot: 1 });
+	client.fire('CARD_POWER_UP_IND', { slot: 1 });
+	run_for(20);
+	eq(resets(), 1, 'loop: once per session, and never for a card the modem has used');
+	eq(client.events()[length(client.events()) - 1], 5, 'loop: later power-ups the normal way');
+	p.tick('m0', {});
+	run_for(20);
+}
+
+// the card powered down while the renewed offer is on its way: the offer
+// that is left over must not power the card for a modem that let it go
+{
+	let t = { now: 1000 };
+	let reader = fake_reader(card_model());
+	let client = fake_client({ delay: 30 });
+	let p = mk(reader, (ref, schema, cb) => cb(null, client), t);
+
+	p.tick('m0', EXT);
+	run_for(80);
+	client.fire('CONNECT_IND', { slot: 1 });
+	run_for(80);
+	for (let i = 0; i < 2; i++) {
+		client.fire('CARD_POWER_UP_IND', { slot: 1 });
+		run_for(80);
+	}
+	client.fire('CARD_POWER_UP_IND', { slot: 1 });
+	run_for(5);
+	// the RESET is out, its answer 30 ms away
+	let ups = length(filter(reader.lines, (l) => l.op == 'power_up'));
+	client.fire('CARD_POWER_DOWN_IND', { slot: 1, mode: 1 });
+	run_for(200);
+	eq(length(filter(client.sent, (x) => x.name == 'RESET')), 1, 'loop race: the renewed offer was started');
+	eq(length(filter(reader.lines, (l) => l.op == 'power_up')), ups,
+	   'loop race: a power-down during it — the card is not powered again for it');
+	eq(index(client.events(), 2), -1, 'loop race: and no card-inserted goes to the modem');
+	p.tick('m0', {});
+	run_for(200);
+}
+
+// a modem that has used the card is no loop, however often it powers it
+{
+	let t = { now: 1000 };
+	let reader = fake_reader(card_model());
+	let client = fake_client();
+	let p = mk(reader, (ref, schema, cb) => cb(null, client), t);
+
+	p.tick('m0', EXT);
+	run_for(20);
+	client.fire('CONNECT_IND', { slot: 1 });
+	run_for(20);
+	client.fire('APDU_IND', { slot: 1, apdu_id: 1, command: rsim.bytes('A0A40000023F00') });
+	run_for(20);
+	for (let i = 0; i < 4; i++) {
+		client.fire('CARD_POWER_UP_IND', { slot: 1 });
+		run_for(20);
+	}
+	eq(length(filter(client.sent, (x) => x.name == 'RESET')), 0, 'loop: power-ups after a served command are not one');
+	p.tick('m0', {});
+	run_for(20);
+}
+
 // --- the channel-read ICCID: decoded the way EF-ICCID is laid out -------------
 //
 // EF-ICCID is 10 swapped BCD bytes with no length byte, 'F'-padded. A first

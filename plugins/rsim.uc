@@ -267,6 +267,14 @@ const EV_CONN_UNAVAILABLE = 0, EV_CONN_AVAILABLE = 1, EV_CARD_INSERTED = 2,
       EV_CARD_REMOVED = 3, EV_CARD_ERROR = 4, EV_CARD_RESET = 5;
 const ERR_UNKNOWN = 0, ERR_NO_LINK = 1, ERR_TIMEOUT = 2;
 
+// Power-ups the modem may ask for, without one APDU between them, before the
+// card is offered anew the other way (offer_inserted). A modem that takes the
+// card sends its first APDU right after the first card-reset; one that
+// rejects it asks again within ~150 ms and gives up after five or six
+// (EG06-E, 2026-12-23), so three is past any retry a working modem makes
+// and still before that one stops asking.
+const LOOP_POWER_UPS = 3;
+
 // the largest response segment the IDL accepts; a T=0 response (256 + SW) is
 // always one, the segmenting is there for correctness, not for practice
 const SEG_MAX = 1024;
@@ -2221,7 +2229,7 @@ function create(deps)
 		// the PIN for, pin_bad a refusal (a wrong PIN) — never again then
 		pin_epoch: 0, pin_done: null, pin_bad: false, pin_force: false, pin_count: null,
 		modem_had: false,      // the modem took the card at least once
-		apdus: 0, last_sw: null, last_error: null, since: now(),
+		apdus: 0, power_ups: 0, inserted_offer: false, last_sw: null, last_error: null, since: now(),
 		queue: [], busy: false,
 	});
 
@@ -2501,7 +2509,9 @@ function create(deps)
 	// forward: card_up holds the modem's APDUs while its ICCID read runs
 	let pump_apdu;
 
-	let card_up = (s, op) => {
+	// `ev` is the event that carries the ATR: card-reset, the answer to the
+	// modem's power-up, unless offer_inserted reports the card inserted
+	let card_up = (s, op, ev) => {
 		let gen = ++s.card_gen;
 
 		// commands for the card before the reset belong to the session it ended
@@ -2550,7 +2560,7 @@ function create(deps)
 
 				log('notice', sprintf('rsim %s: card %s, ATR %s', s.ref,
 					(op == 'reset') ? 'reset' : 'powered up', s.atr));
-				event(s, EV_CARD_RESET, { atr: bytes(s.atr) });
+				event(s, ev ?? EV_CARD_RESET, { atr: bytes(s.atr) });
 			};
 
 			if (card.iccid != null)
@@ -2726,6 +2736,46 @@ function create(deps)
 		});
 	};
 
+	// The other way to give the modem its card, for a firmware that loops on
+	// the first: the Quectel EG06-E (EG06ELAR04A04M4G, UIM Remote 1.0,
+	// HW-observed 2026-12-23; EG06ELAR03A07M4G in ddimension/wwand-rsim#4)
+	// connects on connection-available, asks for a power-up, and answers
+	// every card-reset with the next power-up, never an APDU. No ATR, delay
+	// or wakeup flag changes that, in MBIM or QMI mode. What it takes is the
+	// service's RESET, connection-available again, and the card reported
+	// inserted WITH its ATR: it then reads the card and registers, with no
+	// CONNECT_IND in between. It cannot be the first way: on the RG650E the
+	// RESET drops the calling client and the next EVENT fails with
+	// QMI_ERR_INTERNAL (HW-observed 2026-09-26), and both modems report the
+	// same service version (1.0), so only the loop tells them apart.
+	let offer_inserted = (s) => {
+		s.inserted_offer = true;
+		// a power-up answer still on its way belongs to the loop; a
+		// power-down or disconnect while this runs supersedes it in turn
+		let gen = ++s.card_gen;
+		s.queue = [];
+		log('notice', sprintf('rsim %s: the modem asks for the card %d times without using it — offering it anew: service reset, the card inserted with its ATR',
+			s.ref, s.power_ups));
+
+		let gone = () => s.state == 'failed' || sessions[s.ref] != s || s.card_gen != gen;
+
+		s.client.request('RESET', {}, (e) => {
+			if (gone())
+				return;
+			if (e)
+				log('warn', sprintf('rsim %s: the service reset failed: %J', s.ref, e));
+
+			event(s, EV_CONN_AVAILABLE, null, (e2) => {
+				if (gone())
+					return;
+				if (e2)
+					return fail(s, sprintf('the modem refused the renewed offer: %J', e2));
+
+				card_up(s, 'power_up', EV_CARD_INSERTED);
+			});
+		}, { no_recovery: true });
+	};
+
 	// APDUs go to the card one at a time, in the order the modem sent them
 	pump_apdu = (s) => {
 		if (s.busy || s.reading != null || !length(s.queue) || s.state == 'failed' || !s.rpc)
@@ -2865,7 +2915,17 @@ function create(deps)
 			if (fallbacks[s.ref] != 'local')
 				park_radio(s.ref, 'the modem let go of its remote SIM', () => null);
 		});
-		c.on('CARD_POWER_UP_IND', (d) => mine(d) ? card_up(s, 'power_up') : null);
+		c.on('CARD_POWER_UP_IND', (d) => {
+			if (!mine(d))
+				return;
+
+			// once only: a modem that loops on the other way as well gives
+			// up on its own, and a card it has used is no loop
+			if (!s.apdus && !s.inserted_offer && ++s.power_ups >= LOOP_POWER_UPS)
+				return offer_inserted(s);
+
+			card_up(s, 'power_up');
+		});
 		c.on('CARD_RESET_IND', (d) => mine(d) ? card_up(s, (s.state == 'powered') ? 'reset' : 'power_up') : null);
 		c.on('CARD_POWER_DOWN_IND', (d) => {
 			if (!mine(d))

@@ -46,6 +46,13 @@ Slots: 1, 2 (3 on newer IDL).
    practice one segment).
 4. Modem: `CARD_POWER_DOWN_IND` / `CARD_POWER_UP_IND` / `CARD_RESET_IND` →
    the same on the card; after power-up and reset, `EVENT(card reset, ATR)`.
+   A firmware that answers each card-reset with the next power-up and never
+   sends an APDU (Quectel EG06-E, EG06ELAR04A04M4G, HW-observed 2026-12-23;
+   wwand-rsim#4) gets the card the other way after the third such power-up:
+   `RESET`, `EVENT(connection available)`, `EVENT(card inserted, ATR)`. It
+   then reads the card without a `CONNECT_IND`. That way cannot come first:
+   on the RG650E `RESET` drops the calling client (2026-09-26), and both
+   report UIM Remote 1.0, so only the loop tells them apart.
 5. Client leaving: `EVENT(card removed)`, `EVENT(connection unavailable)`.
    The modem goes back to its local card — which wwand-rsim lets it USE
    only with `rsim_fallback local`: otherwise its radio is parked before
