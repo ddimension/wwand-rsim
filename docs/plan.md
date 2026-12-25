@@ -47,17 +47,30 @@ Slots: 1, 2 (3 on newer IDL).
 4. Modem: `CARD_POWER_DOWN_IND` / `CARD_POWER_UP_IND` / `CARD_RESET_IND` →
    the same on the card; after power-up and reset, `EVENT(card reset, ATR)`.
    A firmware that answers each card-reset with the next power-up and never
-   sends an APDU (Quectel EG06-E, EG06ELAR04A04M4G, HW-observed 2026-12-23;
-   wwand-rsim#4) gets the card the other way after the third such power-up:
-   `RESET`, `EVENT(connection available)`, `EVENT(card inserted, ATR)`. It
-   then reads the card without a `CONNECT_IND`. That way cannot come first:
-   on the RG650E `RESET` drops the calling client (2026-09-26), and both
-   report UIM Remote 1.0, so only the loop tells them apart.
+   sends an APDU (Quectel EG06-E, EG06ELAR04A04M4G, HW-observed 2026-12-23
+   and 2026-12-25; wwand-rsim#4) is offered the card once more after the
+   third such power-up: `RESET`, `EVENT(connection available)`,
+   `EVENT(card inserted, ATR)`. The EG06-E does not read it that way either
+   (2026-12-25; the 2026-12-23 note that it did was a modem on its own SIM):
+   it goes back to its physical card, which the own-card check (step 6)
+   then ends. That way cannot come first: on the RG650E `RESET` drops the
+   calling client (2026-09-26), and both report UIM Remote 1.0, so only the
+   loop tells them apart.
 5. Client leaving: `EVENT(card removed)`, `EVENT(connection unavailable)`.
    The modem goes back to its local card — which wwand-rsim lets it USE
    only with `rsim_fallback local`: otherwise its radio is parked before
    the events (the configuration still assigning a remote SIM) and stays
    off until the remote card is connected again.
+6. A modem that has not sent one command to the remote card is not taken to
+   be using it. The card's identity reaches the core (`deps.reader_card`)
+   only with the first command served: published earlier, the core showed
+   it as the modem's card while the modem ran on its own (EG06-E, QMI mode,
+   2026-12-25). And a powered session whose modem registers on a card with
+   another ICCID, no command served, is a failed session: the identity is
+   withdrawn, the fallback decides about the radio, the start is retried
+   with backoff. Before, the session stayed "in use by the modem" on a
+   modem that had silently gone back to its physical SIM, whatever
+   `rsim_fallback` said (wwand-rsim#4).
 
 The commands are **T=0 TPDUs** (CLA INS P1 P2 P3 [data]); the modem does GET
 RESPONSE itself, the client passes `61xx`/`6Cxx` back unchanged.

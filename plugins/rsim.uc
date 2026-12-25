@@ -2313,6 +2313,34 @@ function create(deps)
 		return false;
 	};
 
+	// The remote card's identity goes to the core only once the modem has
+	// used the card: until its first command was served, it is staged on the
+	// session. Published at once, the core adopted it (sim.uc reads the
+	// reader card's identity instead of the modem's) while the modem ran on
+	// its own card — `wwand status` then showed the remote card's ICCID and
+	// IMSI for a modem that had never sent it a command (Quectel EG06-E,
+	// EG06ELAR04A04M4G, QMI mode, 2026-12-25), and the own-card check in
+	// tick() could not see the modem's real card either.
+	// A reader with no identity of its own (a phone relay, the BT helper)
+	// is not held up by it: the modem reads the card with its own commands
+	// whatever the core's state, and the first of them publishes it — the
+	// wedge fixed in 7739a05 was the core waiting while the card already
+	// served APDUs.
+	let stage_card = (s, card) => {
+		s.staged_card = card;
+
+		return (s.apdus > 0) ? publish_card(s.ref, card) : false;
+	};
+
+	// Both ICCIDs as digits, compared on the first 18: the Luhn digit and a
+	// trailing F are reported by some sources and not by others. Unknown on
+	// either side is "cannot tell", never "different".
+	let iccid_differs = (a, b) => {
+		let da = replace(sprintf('%s', a ?? ''), /[^0-9]/g, ''), db = replace(sprintf('%s', b ?? ''), /[^0-9]/g, '');
+
+		return length(da) >= 18 && length(db) >= 18 && substr(da, 0, 18) != substr(db, 0, 18);
+	};
+
 	// The PIN entry for the card this modem runs remotely — the half of the
 	// PIN story the core deliberately has none of (ddimension/wwand#80: PIN
 	// entry belongs in the plugin). The card never appears in the modem's
@@ -2539,14 +2567,14 @@ function create(deps)
 			// never adopts the card: the modem stays REGISTERING with an
 			// empty identity. The ICCID is read through the channel then.
 			let m = deps.modem_of?.(s.ref)?.modem;
-			let card = m?.reader_card ?? { iccid: null, imsi: null };
+			let card = s.staged_card ?? m?.reader_card ?? { iccid: null, imsi: null };
 
 			// the card's identity for this session: already published (the
 			// reader's info event, an earlier session of the same reader),
 			// or the channel read below fills it
 			s.card_iccid ??= (card.iccid != null) ? sprintf('%s', card.iccid) : null;
 
-			publish_card(s.ref, card);
+			stage_card(s, card);
 
 			// the card goes to the modem only once the read is done: the
 			// modem's APDUs and ours share the card's basic channel, whose
@@ -2583,7 +2611,7 @@ function create(deps)
 					return pump_apdu(s);
 
 				if (found.iccid != null) {
-					publish_card(s.ref, { iccid: found.iccid, imsi: found.imsi ?? card.imsi ?? null });
+					stage_card(s, { iccid: found.iccid, imsi: found.imsi ?? card.imsi ?? null });
 					s.card_iccid = found.iccid;
 					log('notice', sprintf('rsim %s: channel-read ICCID %s%s (through the reader)', s.ref, found.iccid,
 						(found.imsi != null) ? sprintf(', IMSI %s…', substr(found.imsi, 0, 5)) : ''));
@@ -2825,6 +2853,10 @@ function create(deps)
 
 			s.apdus++;
 			s.last_sw = sprintf('%02X%02X', resp[length(resp) - 2], resp[length(resp) - 1]);
+
+			// the modem uses the card: now its identity is the modem's
+			if (s.apdus == 1 && s.staged_card)
+				publish_card(s.ref, s.staged_card);
 			log('debug', sprintf('rsim %s: apdu %d INS %02X -> SW %s, %d bytes, %d ms', s.ref,
 				a.apdu_id, a.command[1] ?? 0, s.last_sw, length(resp) - 2, ms));
 
@@ -3003,7 +3035,7 @@ function create(deps)
 				// modem's UIM slots (`wwandctl slots` shows the active remote
 				// slot as absent while its APDU session runs; RG502Q-EA,
 				// 2026-11-14). sim.uc's unlock and read_identity adopt it.
-				publish_card(ref, { iccid: i.iccid ?? null, imsi: i.imsi ?? null });
+				stage_card(s, { iccid: i.iccid ?? null, imsi: i.imsi ?? null });
 				s.card_iccid = (i.iccid != null && i.iccid != '') ? sprintf('%s', i.iccid) : s.card_iccid;
 
 				keep_settings(ref, ev.iccid, ev.sim);
@@ -3016,6 +3048,8 @@ function create(deps)
 				// the next card is not this one: its identity — and the PIN
 				// bound to it — start over
 				s.card_iccid = null;
+				s.staged_card = null;
+				publish_card(ref, null);
 				// nothing for that card is answered any more; the modem
 				// stays connected and powers the next card up itself
 				s.card_gen++;
@@ -3363,6 +3397,34 @@ function create(deps)
 			// a modem on its own card can lend one — and one that is being
 			// offered a remote card must hear nothing else first
 			let mo = deps.modem_of?.(ref)?.modem;
+
+			// Offered, powered, not one command served, and registered on a
+			// card whose ICCID is not the remote one's: the modem went back
+			// to its own card. It does so silently — the session stays
+			// "powered" and own_hold() keeps the radio on, whatever the
+			// fallback says (Quectel EG06-E, EG06ELAR04A04M4G, after the
+			// renewed offer, MBIM and QMI mode, 2026-12-25; wwand-rsim#4).
+			// A failure like any other: the identity is withdrawn, the
+			// fallback decides about the radio below, and it is retried
+			// with backoff. Only a registration made during this session
+			// counts (the modem was seen unregistered first): the identity
+			// on the modem object can be the previous card's until the modem
+			// registers anew and the core reads it again. Zero commands is
+			// what makes it safe: no modem registers on a card it has not
+			// read (EF-IMSI, AUTHENTICATE), so with none served the
+			// registration cannot be on the remote card, whatever the stale
+			// identity says.
+			if (s && !registered(ref))
+				s.seen_unregistered = true;
+
+			if (s && s.seen_unregistered && s.state == 'powered' && !s.apdus && registered(ref) &&
+			    iccid_differs(mo?.info?.iccid, s.card_iccid)) {
+				let own = replace(sprintf('%s', mo.info.iccid), /[^0-9]/g, '');
+
+				fail(s, sprintf('the modem registered on its own card (ICCID …%s), not on the remote one — no command reached the remote card',
+					substr(own, length(own) - 4)));
+				s = sessions[ref];
+			}
 
 			if (!cfg && !s && mo && sap_asked[ref] !== mo && mo.state == 'READY' && deps.qmi_client) {
 				sap_asked[ref] = mo;

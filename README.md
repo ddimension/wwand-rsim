@@ -119,7 +119,9 @@ never sent anything (unblock it off-router), and a card whose PIN is
 asked but none is configured for it is not guessed at. After a
 successful entry the plugin asks the core to resume a modem that had
 stopped for want of a card (`deps.retry_sim`). The card's identity
-reaches the core through `deps.reader_card`; both need wwand 1.10.0_pre44
+reaches the core through `deps.reader_card` once the modem has sent the
+card its first command (a modem that registers on another card before
+that ends the session: it went back to its own SIM); both need wwand 1.10.0_pre44
 or later (ddimension/wwand#97) — an older core gets no identity for a
 remote card, and the log says so. A reader that sends no identity of
 its own (a phone relay, the Bluetooth helper) gets it read through the

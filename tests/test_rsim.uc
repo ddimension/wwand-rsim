@@ -538,6 +538,7 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 // card 89011234567890123421; the other shapes run on their own modems (the read
 // happens once per modem).
 {
+	const MODEM_CMD = 'A0F2000016';
 	// the read happens once the modem connects to the offered card
 	let chans = (answer) => {
 		let logs = [];
@@ -555,10 +556,14 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 			qmi_release: (ref, c) => null,
 			now: () => t.now,
 		});
+		// the identity reaches the core with the modem's first command
+		// (MODEM_CMD, a STATUS; the identity reads are the plugin's own)
 		let connect = (ref) => {
 			p.tick(ref, EXT);
 			run_for(20);
 			client.fire('CONNECT_IND', { slot: 1 });
+			run_for(20);
+			client.fire('APDU_IND', { slot: 1, apdu_id: 1, command: rsim.bytes(MODEM_CMD) });
 			run_for(20);
 		};
 
@@ -598,7 +603,7 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 
 	modem_obj('mknown').reader_card = known;
 	d.connect('mknown');
-	eq(filter(d.reader.lines, (l) => l.op == 'tpdu'), [],
+	eq(filter(d.reader.lines, (l) => l.op == 'tpdu' && l.data != MODEM_CMD), [],
 		'EF-ICCID: no file operation goes to a card whose identity is known');
 	eq(modem_obj('mknown').reader_card?.iccid, known.iccid,
 		'EF-ICCID: the known identity stays');
@@ -621,7 +626,7 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	e.connect('mimsi');
 	eq(modem_obj('mimsi').reader_card, { iccid: '89011234567890123421', imsi: '262011234567890' },
 		'EF-IMSI: read through the USIM named in EF-DIR, published with the ICCID');
-	eq(map(filter(e.reader.lines, (l) => l.op == 'tpdu'), (l) => l.data),
+	eq(map(filter(e.reader.lines, (l) => l.op == 'tpdu' && l.data != MODEM_CMD), (l) => l.data),
 		[ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C022F00',
 		  '00B2010400', '00B2010414', '00B2020400', '00A4040C10' + USIM,
 		  '00A4000C026F07', '00B0000009', '00C0000009', '00A4000C023F00' ],
@@ -635,7 +640,9 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	f.connect('mpin');
 	eq(modem_obj('mpin').reader_card, { iccid: '89011234567890123421', imsi: null },
 		'EF-IMSI: a PIN-protected IMSI (6982) leaves it out; the ICCID is published');
-	eq(f.reader.lines[length(f.reader.lines) - 1]?.data, '00A4000C023F00',
+	let own_reads = filter(f.reader.lines, (l) => l.data != MODEM_CMD);
+
+	eq(own_reads[length(own_reads) - 1]?.data, '00A4000C023F00',
 		'EF-IMSI: ...and the MF is selected again at the end');
 
 	// a label (tag 50) before the AID is still a USIM template; an IMSI whose
@@ -697,6 +704,99 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	p.stop?.();
 }
 
+// --- the identity waits for the modem's first command; a modem on its own card ---
+// The remote card's identity is the core's only once the modem uses the card,
+// and a modem that registers on another card without having sent one command
+// is a failed session — its radio parked by the fallback (wwand-rsim#4, EG06-E).
+{
+	let mk = (ref, info, no_park) => {
+		let logs = [], radio = [];
+		let t = { now: 1000 };
+		let reader = fake_reader(card_model());
+		let client = fake_client();
+		let mo = { state: 'READY', info: info };
+
+		modems_by_ref[ref] = mo;
+		let p = rsim.create({
+			pin_ledger: MK_LEDGER,
+			log: (l, m) => push(logs, l + ': ' + m),
+			sim_changed: () => null,
+			open_helper: reader.open_helper,
+			helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (r) => ({ modem: modem_obj(r) }),
+			qmi_client: (r, schema, cb) => cb(null, client),
+			qmi_release: (r, c) => null,
+			modem_radio: (r, on, cb) => { push(radio, [ r, on ]); if (!no_park) mo.lowpower_parked = !on; cb?.(null); },
+			now: () => t.now,
+		});
+
+		return { p: p, t: t, logs: logs, radio: radio, client: client, mo: mo, reader: reader };
+	};
+	// the session starts with the radio parked (seen unregistered), then the
+	// modem registers again — on whatever card it then uses
+	let up = (x, ref, stay_registered) => {
+		x.p.tick(ref, EXT);
+		run_for(20);
+		x.client.fire('CONNECT_IND', { slot: 1 });
+		run_for(60);
+		if (stay_registered)
+			x.mo.lowpower_parked = false;
+		x.p.tick(ref, EXT);
+		run_for(20);
+		// powered: own_hold() lets the core bring the radio up again
+		x.mo.lowpower_parked = false;
+	};
+
+	let a = mk('mstage', { iccid: null, imsi: null });
+
+	up(a, 'mstage');
+	eq(modem_obj('mstage').reader_card, null, 'identity: staged while the modem has not used the card');
+	a.client.fire('APDU_IND', { slot: 1, apdu_id: 1, command: rsim.bytes('A0F2000016') });
+	run_for(20);
+	eq(modem_obj('mstage').reader_card?.iccid, '89011234567890123421', 'identity: published with the first command served');
+	a.reader.on_line('{"event":"removed"}');
+	run_for(20);
+	eq(modem_obj('mstage').reader_card, null, 'identity: withdrawn when the card leaves the reader — the next one is another card');
+
+	let b = mk('mown', { iccid: '8988239000176000890', imsi: '901281234567890' });
+
+	up(b, 'mown');
+	b.t.now += 10;
+	b.p.tick('mown', EXT);
+	run_for(20);
+	eq(length(filter(b.logs, (m) => index(m, 'registered on its own card (ICCID …0890)') >= 0)), 1,
+	   'own card: registered on another ICCID with no command served is a failure, logged once');
+	eq(modem_obj('mown').reader_card, null, 'own card: no remote identity left for the core');
+	b.p.tick('mown', EXT);
+	run_for(20);
+	eq(length(filter(b.radio, (r) => r[1] === false)) >= 1, true, 'own card: the radio is parked (fallback off)');
+
+	// the same ICCID, or one that is not known, is not taken for another card
+	let c = mk('msame', { iccid: '89011234567890123421', imsi: null });
+
+	up(c, 'msame');
+	c.p.tick('msame', EXT);
+	run_for(20);
+	eq(length(filter(c.logs, (m) => index(m, 'not on the remote one') >= 0)), 0, 'own card: the remote card\'s own ICCID is not another card');
+
+	// registered all along (a radio that does not park) on an ICCID from
+	// before the session: possibly stale, not taken for the card it now uses
+	let st = mk('mstale', { iccid: '8988239000176000890', imsi: null }, true);
+
+	up(st, 'mstale', true);
+	st.p.tick('mstale', EXT);
+	run_for(20);
+	eq(length(filter(st.logs, (m) => index(m, 'not on the remote one') >= 0)), 0,
+	   'own card: an identity from before any new registration in this session decides nothing');
+
+	let d = mk('munk', { iccid: null, imsi: null });
+
+	up(d, 'munk');
+	d.p.tick('munk', EXT);
+	run_for(20);
+	eq(length(filter(d.logs, (m) => index(m, 'not on the remote one') >= 0)), 0, 'own card: an unknown modem ICCID decides nothing');
+}
+
 // --- a core without the card-identity interface ----------------------------------
 // The modem object is the daemon's: without deps.reader_card the identity is
 // not written onto it from here; the log says once what is missing.
@@ -723,6 +823,8 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	run_for(60);
 	client.fire('CARD_RESET_IND', { slot: 1 });
 	run_for(60);
+	client.fire('APDU_IND', { slot: 1, apdu_id: 1, command: rsim.bytes('A0F2000016') });
+	run_for(20);
 	eq(modem_obj('mnoseam').reader_card, null, 'no deps.reader_card: the daemon\'s modem object is left alone');
 	eq(length(filter(logs, (m) => index(m, 'no deps.reader_card') >= 0)), 1, 'no deps.reader_card: ...and the log says so, once');
 }
